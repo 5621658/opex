@@ -71,7 +71,7 @@ async function call(path: string, opts: { method?: string; body?: unknown; token
   const r = await fetch(`${opts.base ?? API}${path}`, {
     method: opts.method ?? "GET",
     headers: {
-      Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json", Accept: "application/json",
+      Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json", Accept: "application/json", "Accept-Language": "en-US",
       ...(opts.lang === false ? {} : { "Content-Language": "en-US" }), "X-EBAY-C-MARKETPLACE-ID": marketplace(),
     },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
