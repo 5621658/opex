@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Product } from "@/lib/types";
 
-type Aspect = { name: string; required: boolean; values: string[] };
+type Aspect = { name: string; required: boolean; values: string[]; freeText?: boolean };
 type Sugg = { id: string; name: string; path: string };
 
 export default function Editor({ id, initial, ebayConnected, onChanged }: { id: string; initial: Product; ebayConnected: boolean; onChanged: () => void }) {
@@ -25,7 +25,12 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
         const add: Record<string, string> = {};
         for (const a of list) {
           const hit = Object.entries(x.details ?? {}).find(([k]) => k.toLowerCase() === a.name.toLowerCase());
-          if (hit && !have.has(a.name.toLowerCase())) add[a.name] = hit[1];
+          if (!hit || have.has(a.name.toLowerCase())) continue;
+          const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
+          const want = norm(hit[1]);
+          if (a.freeText || a.values.length === 0) { add[a.name] = hit[1]; continue; }
+          const match = a.values.find((v) => norm(v) === want) ?? a.values.find((v) => norm(v) && (want.startsWith(norm(v)) || norm(v).startsWith(want)));
+          if (match) add[a.name] = match;
         }
         return Object.keys(add).length ? { ...x, specifics: { ...x.specifics, ...add } } : x;
       });
@@ -34,7 +39,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
   }, [p.ebayCategoryId]);
 
   const requiredMissing = useMemo(
-    () => aspects.filter((a) => a.required && !p.specifics[a.name] && !p.variationAxes.some((x) => x.toLowerCase() === a.name.toLowerCase())),
+    () => aspects.filter((a) => a.required && !p.specifics[a.name] && !p.variationAxes.some((x) => a.name.toLowerCase().includes(x.toLowerCase()))),
     [aspects, p.specifics, p.variationAxes],
   );
 

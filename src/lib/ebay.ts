@@ -191,9 +191,9 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
 
   const token = await userToken();
   const allowed = await categoryAspects(p.ebayCategoryId);
-  const have = { ...(p.details ?? {}), ...p.specifics };
-  const lower = new Set(Object.keys(have).filter((k) => have[k]).map((k) => k.toLowerCase()));
-  const missingReq = allowed.filter((a) => a.required && !lower.has(a.name.toLowerCase()) && !(p.variationAxes.map((x) => x.toLowerCase()).includes(a.name.toLowerCase())));
+  const axesLower = p.variationAxes.map((x) => x.toLowerCase());
+  const lower = new Set(Object.keys(p.specifics).filter((k) => p.specifics[k]).map((k) => k.toLowerCase()));
+  const missingReq = allowed.filter((a) => a.required && !lower.has(a.name.toLowerCase()) && !axesLower.some((x) => a.name.toLowerCase().includes(x)));
   if (missingReq.length) throw new EbayError(`Required item specifics for this category are missing: ${missingReq.map((a) => a.name).join(", ")}.`, { missingAspects: missingReq.map((a) => a.name) });
 
   let pre: Prereqs;
@@ -214,10 +214,15 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
   await save();
   const img = (u: string) => progress.images![u] ?? u;
 
+  const axisMap: Record<string, string> = {};
+  for (const ax of p.variationAxes) {
+    const l = ax.toLowerCase();
+    axisMap[ax] = (allowed.find((a) => a.name.toLowerCase() === l) ?? allowed.find((a) => a.name.toLowerCase().includes(l)))?.name ?? ax;
+  }
   const hasVars = p.variations.length > 1 && p.variationAxes.length > 0 && p.variations.every((v) => p.variationAxes.every((a) => v.attributes[a]));
   const baseSku = slug(p.asin);
-  const axesLower = new Set(p.variationAxes.map((x) => x.toLowerCase()));
-  const commonSrc = Object.fromEntries(Object.entries({ ...(p.details ?? {}), ...p.specifics }).filter(([k]) => !(hasVars && axesLower.has(k.toLowerCase()))));
+  const axisNames = new Set([...p.variationAxes, ...Object.values(axisMap)].map((x) => x.toLowerCase()));
+  const commonSrc = Object.fromEntries(Object.entries(p.specifics).filter(([k]) => !(hasVars && axisNames.has(k.toLowerCase()))));
   const common = aspectsFor(commonSrc, allowed);
   const desc = buildDescriptionHtml(p);
   const gtin = p.gtin.match(/\b\d{12,14}\b/)?.[0];
@@ -236,7 +241,7 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
       const sku = `${baseSku}-${slug(v.asin || Object.values(v.attributes).join("-"))}`;
       skus.push({ sku, attrs: v.attributes });
       if (progress.items!.includes(sku)) continue;
-      const aspects = { ...common, ...Object.fromEntries(Object.entries(v.attributes).map(([k, val]) => [k, [val]])) };
+      const aspects = { ...common, ...Object.fromEntries(Object.entries(v.attributes).map(([k, val]) => [axisMap[k] ?? k, [val]])) };
       const vimgs = v.images.length ? v.images : p.images.slice(0, 1);
       vimgs.forEach((x) => usedImgs.add(x));
       const r = await call(`/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, { method: "PUT", token, body: itemBody(aspects, vimgs, v.upc) });
@@ -244,8 +249,9 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
       progress.items!.push(sku); await save();
     }
     if (!progress.group) {
-      const specs = p.variationAxes.map((name) => ({ name, values: [...new Set(p.variations.map((v) => v.attributes[name]))] }));
-      const imageAxis = p.variationAxes.find((a) => a.toLowerCase() === "color") ?? undefined;
+      const specs = p.variationAxes.map((name) => ({ name: axisMap[name] ?? name, values: [...new Set(p.variations.map((v) => v.attributes[name]))] }));
+      const imageAxisRaw = p.variationAxes.find((a) => a.toLowerCase() === "color");
+      const imageAxis = imageAxisRaw ? (axisMap[imageAxisRaw] ?? imageAxisRaw) : undefined;
       const r = await call(`/sell/inventory/v1/inventory_item_group/${encodeURIComponent(baseSku)}`, { method: "PUT", token, body: {
         title: p.ebayTitle, description: desc, imageUrls: p.images.slice(0, 24).map(img), aspects: common, variantSkus: skus.map((s) => s.sku),
         variesBy: { ...(imageAxis ? { aspectsImageVariesBy: [imageAxis] } : {}), specifications: specs },
