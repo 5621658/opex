@@ -35,3 +35,6 @@
 ## Deploy
 GitHub: you have a verified Student Developer Pack (through 2028-09-27). The app needs nothing from it; a normal private repo is enough.
 Push to GitHub → import in Vercel → add the env vars above → deploy → open app → Connect eBay.
+
+
+
