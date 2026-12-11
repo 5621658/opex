@@ -19,6 +19,7 @@ export type Product = {
   features: string[];
   images: string[];
   specifics: Record<string, string>;   // eBay item specifics (Brand, Color, Material ...)
+  details: Record<string, string>;     // all Amazon product details; matched to eBay aspects when names line up
   dimensions: string;
   weight: string;
   amazonCategory: string;

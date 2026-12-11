@@ -148,6 +148,12 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
   const material = pick(d, "material", "material type", "fabric type");
   const cats = arr(raw.categories).map(str).filter(Boolean);
 
+  const NOISE = /^(asin|best sellers rank|customer reviews|date first available|item weight|package dimensions|product dimensions|manufacturer part number|upc|global trade identification number)$/i;
+  const details: Record<string, string> = {};
+  for (const x of arr(raw.product_details)) {
+    const k = str(x?.type), v = str(x?.value);
+    if (k && v && v.length < 200 && !NOISE.test(k)) details[k] = v;
+  }
   const specifics: Record<string, string> = {};
   const put = (k: string, v: string) => { if (v) specifics[k] = v; };
   put("Brand", brand); put("MPN", mpn); put("Model", model); put("Manufacturer", manufacturer);
@@ -161,7 +167,7 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
   let axes: string[] = [];
   const vv = raw.variations_values;
   if (vv && typeof vv === "object" && !Array.isArray(vv)) axes = Object.keys(vv);
-  else if (Array.isArray(vv)) axes = uniq(vv.map((x) => str(x?.name ?? x?.type)).filter(Boolean));
+  else if (Array.isArray(vv)) axes = uniq(vv.map((x) => str(x?.variant_name ?? x?.name ?? x?.type)).filter(Boolean));
   if (!axes.length && rawVars.length) {
     const first = str(rawVars[0]?.name);
     if (first.includes(":")) axes = first.split(/[,|]/).map((s) => s.split(":")[0].trim()).filter(Boolean);
@@ -169,6 +175,10 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
   const variations: Variation[] = rawVars.map((v: Raw) => ({
     asin: str(v.asin), attributes: parseVariationAttrs(v, axes), images: images(v.images ?? (v.image ? [v.image] : [])), upc: str(v.upc),
   })).filter((v) => v.asin || Object.keys(v.attributes).length);
+  if (variations.length > 250) {
+    missing.push(`Amazon lists ${variations.length} variations; eBay allows 250 per listing, so only the first 250 were kept.`);
+    variations.length = 250;
+  }
 
   if (rawVars.length && (!axes.length || variations.some((v) => !Object.keys(v.attributes).length)))
     missing.push("Variations were found but their Color/Size options couldn't be read reliably. Review them below or list as a single item.");
@@ -182,7 +192,7 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
 
   return {
     asin, sourceUrl, title, ebayTitle: "", brand, manufacturer, model, mpn, gtin, description, features,
-    images: imgs.slice(0, 24), specifics, dimensions, weight, amazonCategory: cats.join(" > "),
+    images: imgs.slice(0, 24), specifics, details, dimensions, weight, amazonCategory: cats.join(" > "),
     ebayCategoryId: "", ebayCategoryName: "", variationAxes: axes, variations, missing,
   };
 }

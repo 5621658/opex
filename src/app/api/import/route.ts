@@ -39,30 +39,9 @@ export async function POST(req: Request) {
     }
     await stage(id, "extracting", { raw: { parent: rawParent } });
 
-    // Stage 2: variations (child pages give exact attributes + images). Capped to protect credits.
+    // Stage 2: images and variations come with the parent record
     const product: Product = normalize(rawParent, canon, asin);
-    const childAsins = [...new Set(product.variations.map((v) => v.asin).filter((a): a is string => !!a && a !== asin))].slice(0, 12);
-    if (childAsins.length > 1) {
-      try {
-        const kids = await fetchAmazon(childAsins.map((a) => `https://www.amazon.com/dp/${a}`), 120_000);
-        const byAsin = new Map(kids.filter((k) => k && k.asin).map((k) => [String(k.asin), k]));
-        for (const v of product.variations) {
-          const k = v.asin ? byAsin.get(v.asin) : undefined; if (!k) continue;
-          const n = normalize(k, canon, v.asin!);
-          if (n.images.length) v.images = n.images;
-          if (n.gtin) v.upc = n.gtin.match(/\b\d{12,13}\b/)?.[0];
-          for (const ax of product.variationAxes) {
-            const val = n.specifics[ax] ?? (ax.toLowerCase() === "size" ? n.specifics.Size : undefined);
-            if (val && !v.attributes[ax]) v.attributes[ax] = val;
-          }
-        }
-        await db().from("imports").update({ raw: { parent: rawParent, children: kids } }).eq("id", id);
-      } catch (e) {
-        product.missing.push(`Variation details couldn't be fully fetched (${(e as Error).message}). Parent data was kept.`);
-      }
-    } else if (product.variations.length > 12) {
-      product.missing.push("More than 12 variations; only the first 12 were detailed.");
-    }
+    await db().from("imports").update({ raw: { parent: rawParent } }).eq("id", id);
 
     // Stage 3: prepare eBay listing
     await stage(id, "preparing");

@@ -17,7 +17,20 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
 
   useEffect(() => {
     if (!p.ebayCategoryId) return;
-    fetch(`/api/ebay/aspects?categoryId=${p.ebayCategoryId}`).then((r) => r.json()).then((j) => setAspects(j.aspects ?? [])).catch(() => setAspects([]));
+    fetch(`/api/ebay/aspects?categoryId=${p.ebayCategoryId}`).then((r) => r.json()).then((j) => {
+      const list: Aspect[] = j.aspects ?? [];
+      setAspects(list);
+      setP((x) => {
+        const have = new Set(Object.keys(x.specifics).map((k) => k.toLowerCase()));
+        const add: Record<string, string> = {};
+        for (const a of list) {
+          const hit = Object.entries(x.details ?? {}).find(([k]) => k.toLowerCase() === a.name.toLowerCase());
+          if (hit && !have.has(a.name.toLowerCase())) add[a.name] = hit[1];
+        }
+        return Object.keys(add).length ? { ...x, specifics: { ...x.specifics, ...add } } : x;
+      });
+    }).catch(() => setAspects([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.ebayCategoryId]);
 
   const requiredMissing = useMemo(

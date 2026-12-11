@@ -191,7 +191,9 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
 
   const token = await userToken();
   const allowed = await categoryAspects(p.ebayCategoryId);
-  const missingReq = allowed.filter((a) => a.required && !p.specifics[a.name] && !(p.variationAxes.map((x) => x.toLowerCase()).includes(a.name.toLowerCase())));
+  const have = { ...(p.details ?? {}), ...p.specifics };
+  const lower = new Set(Object.keys(have).filter((k) => have[k]).map((k) => k.toLowerCase()));
+  const missingReq = allowed.filter((a) => a.required && !lower.has(a.name.toLowerCase()) && !(p.variationAxes.map((x) => x.toLowerCase()).includes(a.name.toLowerCase())));
   if (missingReq.length) throw new EbayError(`Required item specifics for this category are missing: ${missingReq.map((a) => a.name).join(", ")}.`, { missingAspects: missingReq.map((a) => a.name) });
 
   let pre: Prereqs;
@@ -214,7 +216,9 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
 
   const hasVars = p.variations.length > 1 && p.variationAxes.length > 0 && p.variations.every((v) => p.variationAxes.every((a) => v.attributes[a]));
   const baseSku = slug(p.asin);
-  const common = aspectsFor(p.specifics, allowed);
+  const axesLower = new Set(p.variationAxes.map((x) => x.toLowerCase()));
+  const commonSrc = Object.fromEntries(Object.entries({ ...(p.details ?? {}), ...p.specifics }).filter(([k]) => !(hasVars && axesLower.has(k.toLowerCase()))));
+  const common = aspectsFor(commonSrc, allowed);
   const desc = buildDescriptionHtml(p);
   const gtin = p.gtin.match(/\b\d{12,14}\b/)?.[0];
 
