@@ -11,8 +11,11 @@ const DOMAINS = ["amazon.com"]; // v1: US marketplace only (matches EBAY_US); ex
 
 /** Accepts any Amazon product URL (incl. a.co short links are NOT resolved) and returns the canonical /dp/ASIN URL. */
 export function parseAmazonUrl(input: string): { asin: string; url: string } {
+  let raw = input.trim();
+  if (/^[A-Za-z0-9]{10}$/.test(raw) && /^B0/i.test(raw)) raw = `https://www.amazon.com/dp/${raw.toUpperCase()}`;
+  else if (!/^https?:\/\//i.test(raw)) raw = `https://${raw}`;
   let u: URL;
-  try { u = new URL(input.trim()); } catch { throw new ImportError("That doesn't look like a URL.", "bad_url"); }
+  try { u = new URL(raw); } catch { throw new ImportError("That doesn't look like a URL.", "bad_url"); }
   const host = u.hostname.replace(/^www\./, "").replace(/^smile\./, "");
   if (host === "a.co" || host === "amzn.to" || host === "amzn.com") {
     throw new ImportError("Short links aren't supported. Open the link in your browser and paste the full amazon.com address.", "unsupported");

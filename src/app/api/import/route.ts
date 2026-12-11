@@ -8,7 +8,7 @@ import type { Product } from "@/lib/types";
 
 export const maxDuration = 300;
 
-const Body = z.object({ url: z.string().min(8).max(500), id: z.string().uuid(), force: z.boolean().optional() });
+const Body = z.object({ url: z.string().min(8).max(5000), id: z.string().uuid(), force: z.boolean().optional() });
 
 async function stage(id: string, stage: string, extra: Record<string, unknown> = {}) {
   await db().from("imports").update({ stage, updated_at: new Date().toISOString(), ...extra }).eq("id", id);
