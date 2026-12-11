@@ -35,14 +35,16 @@ async function tokenRequest(body: URLSearchParams) {
 export async function exchangeCode(code: string) {
   const t = await tokenRequest(new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: env("EBAY_RUNAME") }));
   if (!t.refresh_token) throw new EbayError("eBay did not return a refresh token.");
-  await db().from("ebay_auth").upsert({
+  const { error } = await db().from("ebay_auth").upsert({
     id: 1, refresh_token_enc: encrypt(t.refresh_token), access_token_enc: encrypt(t.access_token),
     access_expires_at: new Date(Date.now() + (t.expires_in - 60) * 1000).toISOString(), scopes: SCOPES.join(" "), updated_at: new Date().toISOString(),
   });
+  if (error) throw new EbayError(`Saving the eBay connection to the database failed: ${error.message}`);
 }
 
 export async function isConnected(): Promise<boolean> {
-  const { data } = await db().from("ebay_auth").select("id").eq("id", 1).maybeSingle();
+  const { data, error } = await db().from("ebay_auth").select("id").eq("id", 1).maybeSingle();
+  if (error) throw new EbayError(`Reading the eBay connection failed: ${error.message}`);
   return !!data;
 }
 

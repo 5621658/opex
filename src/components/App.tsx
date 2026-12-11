@@ -25,9 +25,9 @@ export default function App() {
   const loadHistory = useCallback(async () => { const r = await fetch("/api/history"); if (r.ok) setRows((await r.json()).rows); }, []);
   useEffect(() => {
     loadHistory();
-    fetch("/api/ebay/status").then((r) => r.json()).then((j) => setEbay(j.connected));
-    const q = new URLSearchParams(location.search).get("ebay");
-    if (q) { if (q !== "connected") setError(`eBay connection ${q === "denied" ? "was cancelled or failed verification" : "failed"}. Try again.`); history.replaceState({}, "", "/"); }
+    fetch("/api/ebay/status").then((r) => r.json()).then((j) => { setEbay(j.connected); if (j.error) setError(j.error); });
+    const sp = new URLSearchParams(location.search); const q = sp.get("ebay");
+    if (q) { if (q !== "connected") setError(`eBay connection ${q === "denied" ? "was cancelled or failed verification" : "failed"}${sp.get("msg") ? `: ${sp.get("msg")}` : ""}. Try again.`); history.replaceState({}, "", "/"); }
   }, [loadHistory]);
 
   async function open(id: string) {
@@ -56,7 +56,7 @@ export default function App() {
   return (
     <main className="mx-auto max-w-4xl p-4 sm:p-8 space-y-8">
       <header className="flex items-center justify-between">
-        <h1 className="text-xl font-semibold">Amazon → eBay Draft</h1>
+        <h1 className="text-xl font-semibold">Opex</h1>
         <div className="flex items-center gap-3 text-sm">
           {ebay === null ? null : ebay
             ? <span className="text-emerald-700">● eBay connected</span>

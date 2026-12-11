@@ -12,5 +12,5 @@ export async function GET(req: Request) {
   const jar = await cookies();
   const expected = jar.get("ebay_state")?.value; jar.delete("ebay_state");
   if (!code || !state || !expected || state !== expected) return home("ebay=denied");
-  try { await exchangeCode(code); return home("ebay=connected"); } catch { return home("ebay=error"); }
+  try { await exchangeCode(code); return home("ebay=connected"); } catch (e) { return home("ebay=error&msg=" + encodeURIComponent((e instanceof Error ? e.message : "unknown").slice(0, 300))); }
 }
