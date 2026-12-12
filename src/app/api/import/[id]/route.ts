@@ -18,7 +18,7 @@ const Product = z.object({
   mpn: z.string().max(200), gtin: z.string().max(100), description: z.string().max(20000), features: z.array(z.string().max(1000)).max(30),
   images: z.array(z.string().url()).max(24), specifics: z.record(z.string().max(100), z.string().max(500)), ebayCategoryId: z.string().max(20), ebayCategoryName: z.string().max(500),
   variationAxes: z.array(z.string()).max(5),
-  variations: z.array(z.object({ asin: z.string().optional(), attributes: z.record(z.string(), z.string()), images: z.array(z.string().url()), upc: z.string().optional() })).max(60),
+  variations: z.array(z.object({ asin: z.string().optional(), attributes: z.record(z.string(), z.string()), images: z.array(z.string().url()), upc: z.string().optional() })).max(250),
 }).passthrough();
 
 export async function PATCH(req: Request, { params }: Ctx) {

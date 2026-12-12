@@ -51,6 +51,15 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     const r = await fetch(`/api/ebay/category?q=${encodeURIComponent(p.ebayTitle)}`); const j = await r.json();
     setSugg(j.suggestions ?? []); if (j.error) setMsg({ ok: false, text: j.error });
   }
+  async function downloadCsv() {
+    setMsg(null);
+    try { await save(); } catch (e) { setMsg({ ok: false, text: (e as Error).message }); return; }
+    const r = await fetch(`/api/import/${id}/csv`);
+    if (!r.ok) { setMsg({ ok: false, text: (await r.json().catch(() => ({}))).error || "Couldn't build the file" }); return; }
+    const url = URL.createObjectURL(await r.blob());
+    const a = document.createElement("a"); a.href = url; a.download = `opex-${p.asin}.csv`; a.click(); URL.revokeObjectURL(url);
+    setMsg({ ok: true, text: "Downloaded. In Seller Hub go to Reports → Uploads → Upload, choose Create new drafts, and upload the file. Drafts appear under Listings → Drafts. Price is left blank for you to set." });
+  }
   async function create() {
     setBusy(true); setMsg(null);
     try {
@@ -58,7 +67,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
       const needsLoc = !!loc.postalCode;
       const r = await fetch("/api/drafts", { method: "POST", body: JSON.stringify({ id, ...(needsLoc ? { location: loc } : {}) }) });
       const j = await r.json();
-      if (r.ok) setMsg({ ok: true, text: `Unpublished eBay offer${j.offerIds.length > 1 ? "s" : ""} created (${j.offerIds.length}).${j.warnings?.length ? " Note: " + j.warnings.join(" ") : ""}` });
+      if (r.ok) setMsg({ ok: true, text: `API offer${j.offerIds.length > 1 ? "s" : ""} created (${j.offerIds.length}). These do not show in Seller Hub.${j.warnings?.length ? " Note: " + j.warnings.join(" ") : ""}` });
       else setMsg({ ok: false, text: j.error, needs: j.needs });
     } catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
     finally { setBusy(false); onChanged(); }
@@ -153,7 +162,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
       {msg && (
         <div className={`rounded-lg p-3 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-900" : "bg-red-50 text-red-800"}`}>
           {msg.text}
-          {msg.ok && <> <a className="underline" target="_blank" href="https://www.ebay.com/sh/lst/drafts">Open Seller Hub</a>. Set price and shipping, then publish.</>}
+          {msg.ok && msg.text.startsWith("Downloaded") && <> <a className="underline" target="_blank" href="https://www.ebay.com/sh/reports/uploads">Open Uploads</a></>}
           {msg.needs === "location" && (
             <div className="mt-2 flex gap-2"><input placeholder="Postal code" value={loc.postalCode} onChange={(e) => setLoc({ ...loc, postalCode: e.target.value })} className="rounded border border-zinc-300 px-2 py-1" />
               <input placeholder="US" maxLength={2} value={loc.country} onChange={(e) => setLoc({ ...loc, country: e.target.value.toUpperCase() })} className="w-16 rounded border border-zinc-300 px-2 py-1" />
@@ -163,7 +172,8 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
 
       <div className="flex gap-2 justify-end">
         <button onClick={async () => { if (editing) { try { await save(); } catch (e) { setMsg({ ok: false, text: (e as Error).message }); return; } } setEditing(!editing); }} className="rounded-lg border border-zinc-300 px-4 py-2 text-sm">{editing ? "Done editing" : "Edit Listing"}</button>
-        <button onClick={create} disabled={busy || !ebayConnected || !p.ebayCategoryId} title={!ebayConnected ? "Connect eBay first" : undefined} className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-40">{busy ? "Creating…" : "Create eBay Draft"}</button>
+        <button onClick={create} disabled={busy || !ebayConnected || !p.ebayCategoryId} title="Creates an offer through the API. It will not appear in Seller Hub." className="rounded-lg border border-zinc-300 px-4 py-2 text-sm disabled:opacity-40">{busy ? "Creating…" : "API offer (not in Seller Hub)"}</button>
+        <button onClick={downloadCsv} disabled={busy || !p.ebayCategoryId} className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-40">Download Seller Hub draft file</button>
       </div>
     </section>
   );
