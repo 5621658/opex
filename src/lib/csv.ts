@@ -6,71 +6,80 @@ const ACTION = "Action(SiteID=US|Country=US|Currency=USD|Version=1193|CC=UTF-8)"
 const BASE = ["Custom label (SKU)", "Category ID", "Title", "UPC", "Price", "Quantity", "Item photo URL", "Condition ID", "Description", "Format"];
 
 const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
-const clean = (v: string) => v.replace(/[=;|]/g, " ").replace(/\s+/g, " ").trim(); // reserved in RelationshipDetails
 const sku = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
 
+/** Add the variation's own values (e.g. "Black 7") to the title when they fit in 80 chars and aren't already there. */
+function variantTitle(base: string, values: string[]): string {
+  const extra = values.filter((v) => v && !base.toLowerCase().includes(v.toLowerCase())).join(" ");
+  if (!extra || extra.length > 40) return base;
+  const room = 80 - extra.length - 1;
+  let b = base;
+  if (b.length > room) { const cut = b.slice(0, room); const i = cut.lastIndexOf(" "); b = (i > 20 ? cut.slice(0, i) : cut).replace(/[,\-–|:;/]+$/, "").trim(); }
+  return `${b} ${extra}`;
+}
+
+/**
+ * Seller Hub "Create new drafts" has no variation support: every row becomes its own draft.
+ * So each variation is written as a complete, standalone draft row (title, category, specifics,
+ * photos, description, price), with its own Color/Size etc. filled in.
+ */
 export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}): string {
   const hasVars = p.variations.length > 1 && p.variationAxes.length > 0 &&
     p.variations.every((v) => p.variationAxes.every((a) => v.attributes[a]));
   const axis = (a: string) => axisNames[a] ?? a;
-  const axisSet = new Set(p.variationAxes.flatMap((a) => [a.toLowerCase(), axis(a).toLowerCase()]));
+  const axisKeys = new Set(p.variationAxes.flatMap((a) => [a.toLowerCase(), axis(a).toLowerCase()]));
 
-  const specifics: Record<string, string> = {};
+  const baseSpecifics: Record<string, string> = {};
   for (const [k, v] of Object.entries(p.specifics)) {
-    if (!v || (hasVars && axisSet.has(k.toLowerCase()))) continue;
-    specifics[k] = v;
+    if (!v || (hasVars && axisKeys.has(k.toLowerCase()))) continue;
+    baseSpecifics[k] = v;
   }
-  if (p.brand && !specifics.Brand) specifics.Brand = p.brand;
-  if (p.mpn && !specifics.MPN) specifics.MPN = p.mpn;
-  const specCols = Object.keys(specifics);
+  if (p.brand && !baseSpecifics.Brand) baseSpecifics.Brand = p.brand;
+  if (p.mpn && !baseSpecifics.MPN) baseSpecifics.MPN = p.mpn;
 
-  const header = [ACTION, ...BASE, ...specCols.map((k) => `C:${k}`), "Relationship", "RelationshipDetails"];
-  const gtin = p.gtin.match(/\b\d{12}\b/)?.[0] ?? "";
+  type Item = { sku: string; title: string; upc: string; photos: string[]; specifics: Record<string, string> };
+  const items: Item[] = [];
   const baseSku = sku(p.asin);
+  if (hasVars) {
+    const used = new Set<string>();
+    for (const v of p.variations) {
+      let k = sku(`${baseSku}-${v.asin || Object.values(v.attributes).join("-")}`);
+      while (used.has(k)) k = sku(k + "x");
+      used.add(k);
+      const specifics = { ...baseSpecifics };
+      for (const a of p.variationAxes) specifics[axis(a)] = v.attributes[a];
+      const photos = [...new Set([...v.images, ...p.images])].slice(0, 24);
+      items.push({ sku: k, title: variantTitle(p.ebayTitle, p.variationAxes.map((a) => v.attributes[a])), upc: v.upc?.match(/\b\d{12}\b/)?.[0] ?? "", photos, specifics });
+    }
+  } else {
+    items.push({ sku: baseSku, title: p.ebayTitle, upc: p.gtin.match(/\b\d{12}\b/)?.[0] ?? "", photos: p.images.slice(0, 24), specifics: baseSpecifics });
+  }
 
-  const row = (o: { action?: string; sku: string; upc?: string; photos?: string; common: boolean; rel?: string; relDetails?: string }) => {
-    const m: Record<string, string> = {
-      [ACTION]: o.action ?? "",
-      "Custom label (SKU)": o.sku,
-      "Category ID": o.common ? p.ebayCategoryId : "",
-      Title: o.common ? p.ebayTitle : "",
-      UPC: o.upc ?? "",
-      Price: "", // left blank on purpose: you set price in Seller Hub
-      Quantity: o.common ? "" : "1",
-      "Item photo URL": o.photos ?? "",
-      "Condition ID": o.common ? "NEW" : "",
-      Description: o.common ? buildDescriptionHtml(p).replace(/\s*\r?\n\s*/g, " ") : "",
-      Format: o.common ? "FixedPrice" : "",
-      Relationship: o.rel ?? "",
-      RelationshipDetails: o.relDetails ?? "",
-    };
-    if (o.common) for (const k of specCols) m[`C:${k}`] = specifics[k];
-    return header.map((h) => cell(m[h] ?? "")).join(",");
-  };
+  const specCols = [...new Set(items.flatMap((i) => Object.keys(i.specifics)))];
+  const header = [ACTION, ...BASE, ...specCols.map((k) => `C:${k}`)];
+  const price = p.price && Number(p.price) > 0 ? Number(p.price).toFixed(2) : "";
 
-  const info = [
+  const lines = [
     "#INFO,Version=0.0.2,Template= eBay-draft-listings-template_US",
     "#INFO Action and Category ID are required fields. 1) Set Action to Draft 2) Please find the category ID for your listings here: https://pages.ebay.com/sellerinformation/news/categorychanges.html",
     "#INFO",
+    header.map(cell).join(","),
   ];
-  const lines = [...info, header.map(cell).join(",")];
-  const mainPhotos = p.images.slice(0, 24).join("|");
-
-  if (hasVars) {
-    const details = p.variationAxes
-      .map((a) => `${clean(axis(a))}=${[...new Set(p.variations.map((v) => clean(v.attributes[a])))].join(";")}`).join("|");
-    lines.push(row({ action: "Draft", sku: baseSku, photos: mainPhotos, common: true, relDetails: details }));
-    const used = new Set<string>();
-    for (const v of p.variations) {
-      let s = sku(`${baseSku}-${v.asin || Object.values(v.attributes).join("-")}`);
-      while (used.has(s)) s = sku(s + "x");
-      used.add(s);
-      const rd = p.variationAxes.map((a) => `${clean(axis(a))}=${clean(v.attributes[a])}`).join("|");
-      const vg = v.upc?.match(/\b\d{12}\b/)?.[0];
-      lines.push(row({ sku: s, upc: vg, photos: v.images[0] ?? "", common: false, rel: "Variation", relDetails: rd }));
-    }
-  } else {
-    lines.push(row({ action: "Draft", sku: baseSku, upc: gtin, photos: mainPhotos, common: true }));
+  for (const it of items) {
+    const m: Record<string, string> = {
+      [ACTION]: "Draft", "Custom label (SKU)": it.sku, "Category ID": p.ebayCategoryId, Title: it.title, UPC: it.upc, Price: price,
+      Quantity: "1", "Item photo URL": it.photos.join("|"), "Condition ID": "NEW",
+      Description: buildDescriptionHtml({ ...p, ebayTitle: it.title, specifics: it.specifics }).replace(/\s*\r?\n\s*/g, " "),
+      Format: "FixedPrice",
+    };
+    for (const k of specCols) m[`C:${k}`] = it.specifics[k] ?? "";
+    lines.push(header.map((h) => cell(m[h] ?? "")).join(","));
   }
   return lines.join("\r\n") + "\r\n";
+}
+
+/** File name = the listing title (letters, digits, spaces, . _ - only), so the right CSV is easy to find. */
+export function csvFileName(p: Pick<Product, "ebayTitle" | "title" | "asin">): string {
+  const base = (p.ebayTitle || p.title || p.asin).normalize("NFKD").replace(/[^\p{L}\p{N} ._-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  return `${base || p.asin}.csv`;
 }

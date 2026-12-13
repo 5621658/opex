@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import type { Product } from "@/lib/types";
+import Calculator from "./Calculator";
+import { csvFileName } from "@/lib/csv";
 
 type Aspect = { name: string; required: boolean; values: string[]; freeText?: boolean };
 type Sugg = { id: string; name: string; path: string };
@@ -57,7 +59,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     const r = await fetch(`/api/import/${id}/csv`);
     if (!r.ok) { setMsg({ ok: false, text: (await r.json().catch(() => ({}))).error || "Couldn't build the file" }); return; }
     const url = URL.createObjectURL(await r.blob());
-    const a = document.createElement("a"); a.href = url; a.download = `opex-${p.asin}.csv`; a.click(); URL.revokeObjectURL(url);
+    const a = document.createElement("a"); a.href = url; a.download = csvFileName(p); a.click(); URL.revokeObjectURL(url);
     setMsg({ ok: true, text: "Downloaded. In Seller Hub go to Reports → Uploads → Upload, choose Create new drafts, and upload the file. Drafts appear under Listings → Drafts. Price is left blank for you to set." });
   }
   async function create() {
@@ -158,6 +160,8 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
               </tr>))}</tbody>
           </table></div>
       )}
+
+      <Calculator asin={p.asin} price={p.price} onUse={(v) => set("price", v || undefined)} />
 
       {msg && (
         <div className={`rounded-lg p-3 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-900" : "bg-red-50 text-red-800"}`}>

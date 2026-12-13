@@ -27,6 +27,7 @@ export type Product = {
   ebayCategoryName: string;
   variationAxes: string[];  // e.g. ["Color","Size"]
   variations: Variation[];
+  price?: string;           // optional list price chosen in the calculator; used in the draft CSV
   missing: string[];        // human-readable gaps; never guessed
 };
 

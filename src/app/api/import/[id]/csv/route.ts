@@ -2,7 +2,7 @@ import { z } from "zod";
 import { requireAuth } from "@/lib/session";
 import { db } from "@/lib/db";
 import { categoryAspects } from "@/lib/ebay";
-import { buildDraftCsv } from "@/lib/csv";
+import { buildDraftCsv, csvFileName } from "@/lib/csv";
 import type { Product } from "@/lib/types";
 
 const uuid = z.string().uuid();
@@ -29,7 +29,7 @@ export async function GET(_: Request, { params }: { params: Promise<{ id: string
   const csv = buildDraftCsv(p, axisNames);
   return new Response(csv, { headers: {
     "Content-Type": "text/csv; charset=utf-8",
-    "Content-Disposition": `attachment; filename="opex-${data!.asin}.csv"`,
+    "Content-Disposition": `attachment; filename="${csvFileName(p)}"`,
     "Cache-Control": "no-store",
   } });
 }
