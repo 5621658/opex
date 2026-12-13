@@ -3,6 +3,8 @@ export type Variation = {
   attributes: Record<string, string>;   // e.g. { Color: "Red", Size: "M" }
   images: string[];
   upc?: string;
+  price?: number;       // Amazon price for this variation (absent when Amazon showed none)
+  listPrice?: string;   // your eBay list price for this variation (from the calculator or typed in)
 };
 
 export type Product = {
@@ -27,6 +29,7 @@ export type Product = {
   ebayCategoryName: string;
   variationAxes: string[];  // e.g. ["Color","Size"]
   variations: Variation[];
+  amazonPrice?: number;     // Amazon's current price for the pasted product, when known
   price?: string;           // optional list price chosen in the calculator; used in the draft CSV
   missing: string[];        // human-readable gaps; never guessed
 };

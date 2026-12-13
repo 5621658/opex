@@ -90,6 +90,7 @@ export async function fetchAmazon(urls: string[], deadlineMs = 90_000): Promise<
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "");
 const arr = (v: unknown): any[] => (Array.isArray(v) ? v : []);
 const uniq = <T,>(a: T[]) => [...new Set(a)];
+const num = (x: unknown): number | undefined => { const m = String(x ?? "").replace(/,/g, "").match(/\d+(\.\d+)?/); const v = m ? parseFloat(m[0]) : NaN; return v > 0 ? v : undefined; };
 
 /** Upgrade Amazon thumbnail URLs (…._AC_SX38_.jpg) to the full-size original. */
 export function fullSizeImage(u: string): string {
@@ -173,7 +174,7 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
     if (first.includes(":")) axes = first.split(/[,|]/).map((s) => s.split(":")[0].trim()).filter(Boolean);
   }
   const variations: Variation[] = rawVars.map((v: Raw) => ({
-    asin: str(v.asin), attributes: parseVariationAttrs(v, axes), images: images(v.images ?? (v.image ? [v.image] : [])), upc: str(v.upc),
+    asin: str(v.asin), attributes: parseVariationAttrs(v, axes), images: images(v.images ?? (v.image ? [v.image] : [])), upc: str(v.upc), price: num(v.price),
   })).filter((v) => v.asin || Object.keys(v.attributes).length);
   if (variations.length > 250) {
     missing.push(`Amazon lists ${variations.length} variations; eBay allows 250 per listing, so only the first 250 were kept.`);
@@ -193,7 +194,7 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
   return {
     asin, sourceUrl, title, ebayTitle: "", brand, manufacturer, model, mpn, gtin, description, features,
     images: imgs.slice(0, 24), specifics, details, dimensions, weight, amazonCategory: cats.join(" > "),
-    ebayCategoryId: "", ebayCategoryName: "", variationAxes: axes, variations, missing,
+    ebayCategoryId: "", ebayCategoryName: "", variationAxes: axes, variations, missing, amazonPrice: num(raw.final_price ?? raw.price),
   };
 }
 
@@ -209,7 +210,12 @@ export async function enrichVariationImages(
   maxGroups = 30,
 ): Promise<string[]> {
   if (p.variations.length < 2) return [];
-  const key = (v: Variation) => (v.images[0] ? v.images[0].replace(/\?.*$/, "") : `asin:${v.asin}`);
+  // Photos follow the "look" axes (Color, Style...), not size/count axes. With only size-like axes, fall back to the thumbnail.
+  const sizeLike = /size|count|pack|ounce|oz|capacity|length|width|height|quantity|volume|weight/i;
+  const lookAxes = p.variationAxes.filter((a) => !sizeLike.test(a));
+  const key = (v: Variation) =>
+    lookAxes.length ? lookAxes.map((a) => v.attributes[a] ?? "").join("|")
+    : v.images[0] ? v.images[0].replace(/\?.*$/, "") : `asin:${v.asin}`;
   const groups = new Map<string, Variation[]>();
   for (const v of p.variations) { const k = key(v); (groups.get(k) ?? groups.set(k, []).get(k)!).push(v); }
 
@@ -233,6 +239,8 @@ export async function enrichVariationImages(
 
   const byAsin = new Map<string, string[]>();
   for (const r of records) {
+    const pa = str(r?.asin), pr = num(r?.final_price);
+    if (pa && pr) { const v = p.variations.find((x) => x.asin === pa); if (v && v.price === undefined) v.price = pr; } // free price data from the page we already loaded
     if (!r || r.error) continue;
     const a = str(r.asin) || (str(r.url).match(/\/dp\/([A-Z0-9]{10})/i)?.[1]?.toUpperCase() ?? "");
     const imgs = images([...arr(r.images), r.image_url ?? r.image].filter(Boolean)).slice(0, 24);

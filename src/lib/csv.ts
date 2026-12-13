@@ -37,7 +37,7 @@ export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}
   if (p.brand && !baseSpecifics.Brand) baseSpecifics.Brand = p.brand;
   if (p.mpn && !baseSpecifics.MPN) baseSpecifics.MPN = p.mpn;
 
-  type Item = { sku: string; title: string; upc: string; photos: string[]; specifics: Record<string, string> };
+  type Item = { sku: string; title: string; upc: string; photos: string[]; specifics: Record<string, string>; price?: string };
   const items: Item[] = [];
   const baseSku = sku(p.asin);
   if (hasVars) {
@@ -50,7 +50,7 @@ export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}
       for (const a of p.variationAxes) specifics[axis(a)] = v.attributes[a];
       // a full variation gallery is used alone; a lone thumbnail gets the main photos behind it
       const photos = [...new Set(v.images.length > 1 ? v.images : [...v.images, ...p.images])].slice(0, 24);
-      items.push({ sku: k, title: variantTitle(p.ebayTitle, p.variationAxes.map((a) => v.attributes[a])), upc: v.upc?.match(/\b\d{12}\b/)?.[0] ?? "", photos, specifics });
+      items.push({ sku: k, title: variantTitle(p.ebayTitle, p.variationAxes.map((a) => v.attributes[a])), upc: v.upc?.match(/\b\d{12}\b/)?.[0] ?? "", photos, specifics, price: v.listPrice });
     }
   } else {
     items.push({ sku: baseSku, title: p.ebayTitle, upc: p.gtin.match(/\b\d{12}\b/)?.[0] ?? "", photos: p.images.slice(0, 24), specifics: baseSpecifics });
@@ -68,7 +68,7 @@ export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}
   ];
   for (const it of items) {
     const m: Record<string, string> = {
-      [ACTION]: "Draft", "Custom label (SKU)": it.sku, "Category ID": p.ebayCategoryId, Title: it.title, UPC: it.upc, Price: price,
+      [ACTION]: "Draft", "Custom label (SKU)": it.sku, "Category ID": p.ebayCategoryId, Title: it.title, UPC: it.upc, Price: it.price && Number(it.price) > 0 ? Number(it.price).toFixed(2) : price,
       Quantity: "1", "Item photo URL": it.photos.join("|"), "Condition ID": "NEW",
       Description: buildDescriptionHtml({ ...p, ebayTitle: it.title, specifics: it.specifics }).replace(/\s*\r?\n\s*/g, " "),
       Format: "FixedPrice",

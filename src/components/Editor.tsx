@@ -148,7 +148,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
       {p.variations.length > 0 && (
         <div className="overflow-x-auto"><span className="text-xs text-zinc-500">Variations ({p.variations.length})</span>
           <table className="w-full text-sm mt-1">
-            <thead><tr className="text-left text-zinc-500"><th className="font-normal">ASIN</th>{p.variationAxes.map((a) => <th key={a} className="font-normal">{a}</th>)}<th className="font-normal">Images</th><th /></tr></thead>
+            <thead><tr className="text-left text-zinc-500"><th className="font-normal">ASIN</th>{p.variationAxes.map((a) => <th key={a} className="font-normal">{a}</th>)}<th className="font-normal">Images</th><th className="font-normal">Amazon $</th><th className="font-normal">List $</th><th /></tr></thead>
             <tbody>{p.variations.map((v, i) => (
               <tr key={v.asin ?? i} className="border-t border-zinc-100">
                 <td className="py-1 pr-2 text-zinc-500">{v.asin}</td>
@@ -156,12 +156,17 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
                   <td key={a} className="pr-2"><input value={v.attributes[a] ?? ""} readOnly={!editing}
                     onChange={(e) => set("variations", p.variations.map((x, j) => (j === i ? { ...x, attributes: { ...x.attributes, [a]: e.target.value } } : x)))} className={cls()} /></td>))}
                 <td className="text-zinc-500">{v.images.length}</td>
+                <td className="text-zinc-500 pr-2">{typeof v.price === "number" ? v.price.toFixed(2) : <span title="Amazon showed no price for this variation">?</span>}</td>
+                <td className="pr-2 w-24"><input inputMode="decimal" value={v.listPrice ?? ""} placeholder={p.price ?? ""}
+                  onChange={(e) => set("variations", p.variations.map((x, j) => (j === i ? { ...x, listPrice: e.target.value || undefined } : x)))} className="w-full rounded border border-zinc-300 bg-white px-2 py-1 text-sm" /></td>
                 <td>{editing && <button onClick={() => set("variations", p.variations.filter((_, j) => j !== i))} className="text-zinc-400">×</button>}</td>
               </tr>))}</tbody>
           </table></div>
       )}
 
-      <Calculator asin={p.asin} price={p.price} onUse={(v) => set("price", v || undefined)} />
+      <Calculator asin={p.asin} price={p.price} onUse={(v) => set("price", v || undefined)}
+        variations={p.variations} amazonPrice={p.amazonPrice}
+        onApplyVariations={(prices) => set("variations", p.variations.map((x, j) => ({ ...x, listPrice: prices[j] })))} />
 
       {msg && (
         <div className={`rounded-lg p-3 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-900" : "bg-red-50 text-red-800"}`}>
