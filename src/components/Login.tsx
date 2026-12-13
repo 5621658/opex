@@ -11,7 +11,7 @@ export default function Login() {
   return (
     <main className="min-h-screen grid place-items-center p-6">
       <form onSubmit={submit} className="w-full max-w-sm space-y-3">
-        <h1 className="text-xl font-semibold">Amazon → eBay Draft</h1>
+        <h1 className="text-xl font-semibold">Opex</h1>
         <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} placeholder="Password" className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2" />
         {err && <p className="text-sm text-red-600">{err}</p>}
         <button disabled={busy || !pw} className="w-full rounded-lg bg-zinc-900 text-white py-2 disabled:opacity-40">Sign in</button>
