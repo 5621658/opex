@@ -196,3 +196,54 @@ export function normalize(raw: Raw, sourceUrl: string, asin: string): Product {
     ebayCategoryId: "", ebayCategoryName: "", variationAxes: axes, variations, missing,
   };
 }
+
+/**
+ * The parent record only carries ONE thumbnail per variation. A variation's full photo set lives on its own
+ * Amazon page (/dp/CHILD_ASIN). Sizes of the same color share a thumbnail, so we group variations by
+ * thumbnail and fetch one page per group (e.g. 5 colors x 7 sizes = 5 fetches, not 35).
+ * Returns notes for anything that couldn't be loaded. Never throws for a partial failure.
+ */
+export async function enrichVariationImages(
+  p: Product,
+  fetcher: (urls: string[], deadlineMs?: number) => Promise<Raw[]> = fetchAmazon,
+  maxGroups = 30,
+): Promise<string[]> {
+  if (p.variations.length < 2) return [];
+  const key = (v: Variation) => (v.images[0] ? v.images[0].replace(/\?.*$/, "") : `asin:${v.asin}`);
+  const groups = new Map<string, Variation[]>();
+  for (const v of p.variations) { const k = key(v); (groups.get(k) ?? groups.set(k, []).get(k)!).push(v); }
+
+  const notes: string[] = [];
+  let entries = [...groups.values()];
+  // the page the user pasted is already loaded: its gallery belongs to its own group
+  const own = entries.find((g) => g.some((v) => v.asin === p.asin));
+  if (own && p.images.length > 1) own.forEach((v) => (v.images = p.images.slice(0, 24)));
+  entries = entries.filter((g) => g !== own);
+
+  if (entries.length > maxGroups) {
+    notes.push(`Photos were loaded for ${maxGroups} of ${entries.length} photo groups (to save data credits). The rest use their thumbnail plus the main photos.`);
+    entries = entries.slice(0, maxGroups);
+  }
+  const reps = entries.map((g) => g.find((v) => v.asin)).filter((v): v is Variation => !!v);
+  if (!reps.length) return notes;
+
+  let records: Raw[] = [];
+  try { records = await fetcher(reps.map((v) => `https://www.amazon.com/dp/${v.asin}`), 150_000); }
+  catch (e) { return [...notes, `Variation photos couldn't be loaded (${(e as Error).message}). Thumbnails are used instead.`]; }
+
+  const byAsin = new Map<string, string[]>();
+  for (const r of records) {
+    if (!r || r.error) continue;
+    const a = str(r.asin) || (str(r.url).match(/\/dp\/([A-Z0-9]{10})/i)?.[1]?.toUpperCase() ?? "");
+    const imgs = images([...arr(r.images), r.image_url ?? r.image].filter(Boolean)).slice(0, 24);
+    if (a && imgs.length) byAsin.set(a, imgs);
+  }
+  let failed = 0;
+  for (const g of entries) {
+    const rep = g.find((v) => v.asin);
+    const imgs = rep && byAsin.get(rep.asin!);
+    if (imgs) g.forEach((v) => (v.images = imgs)); else failed++;
+  }
+  if (failed) notes.push(`Couldn't load full photos for ${failed} of ${entries.length} variation photo groups. They use the thumbnail plus the main photos.`);
+  return notes;
+}

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { requireAuth } from "@/lib/session";
 import { db } from "@/lib/db";
-import { fetchAmazon, ImportError, normalize, parseAmazonUrl } from "@/lib/amazon";
+import { enrichVariationImages, fetchAmazon, ImportError, normalize, parseAmazonUrl } from "@/lib/amazon";
 import { buildEbayTitle } from "@/lib/mapping";
 import { suggestCategories } from "@/lib/ebay";
 import type { Product } from "@/lib/types";
@@ -41,6 +41,8 @@ export async function POST(req: Request) {
 
     // Stage 2: images and variations come with the parent record
     const product: Product = normalize(rawParent, canon, asin);
+    // each variation's own photos live on its own Amazon page: fetch one page per photo group
+    product.missing.push(...(await enrichVariationImages(product).catch((e: Error) => [`Variation photos couldn't be loaded (${e.message}).`])));
     await db().from("imports").update({ raw: { parent: rawParent } }).eq("id", id);
 
     // Stage 3: prepare eBay listing

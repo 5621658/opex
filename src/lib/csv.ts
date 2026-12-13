@@ -48,7 +48,8 @@ export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}
       used.add(k);
       const specifics = { ...baseSpecifics };
       for (const a of p.variationAxes) specifics[axis(a)] = v.attributes[a];
-      const photos = [...new Set([...v.images, ...p.images])].slice(0, 24);
+      // a full variation gallery is used alone; a lone thumbnail gets the main photos behind it
+      const photos = [...new Set(v.images.length > 1 ? v.images : [...v.images, ...p.images])].slice(0, 24);
       items.push({ sku: k, title: variantTitle(p.ebayTitle, p.variationAxes.map((a) => v.attributes[a])), upc: v.upc?.match(/\b\d{12}\b/)?.[0] ?? "", photos, specifics });
     }
   } else {
