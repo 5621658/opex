@@ -71,9 +71,6 @@ export default function App() {
       <header className="flex items-center justify-between">
         <h1 className="text-xl font-semibold">Opex</h1>
         <div className="flex items-center gap-3 text-sm">
-          {ebay === null ? null : ebay
-            ? <span className="text-emerald-700">● eBay connected</span>
-            : <a href="/api/ebay/connect" className="rounded-lg bg-blue-600 text-white px-3 py-1.5">Connect eBay</a>}
           <button className="text-zinc-500 hover:text-zinc-900" onClick={async () => { await fetch("/api/auth", { method: "DELETE" }); location.reload(); }}>Sign out</button>
         </div>
       </header>
@@ -129,11 +126,9 @@ export default function App() {
                   </div>
                   <div className="text-right text-xs space-y-1 shrink-0">
                     <div className={r.status === "failed" ? "text-red-600" : "text-zinc-600"}>{r.status}</div>
-                    <div className={r.draftStatus === "created" ? "text-emerald-700" : r.draftStatus === "failed" ? "text-red-600" : "text-zinc-400"}>
-                      {r.draftStatus === "created" ? <a className="underline" target="_blank" href="https://www.ebay.com/sh/lst/drafts">draft created ↗</a> : `draft: ${r.draftStatus}`}
-                    </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {r.status !== "failed" && <button onClick={() => open(r.id)} className="text-xs rounded border border-zinc-300 px-2 py-1 text-zinc-700 hover:bg-zinc-50">Edit</button>}
                     {r.status === "failed" && <button onClick={() => run(r.sourceUrl, true)} disabled={busy} className="text-xs underline text-zinc-600 disabled:opacity-40">Retry</button>}
                     {confirmDel === r.id ? (
                       <span className="flex items-center gap-2 text-xs">
@@ -150,7 +145,7 @@ export default function App() {
               ))}
             </ul>
           )}
-          <p className="text-xs text-zinc-400">Deleting an import removes it from Opex only. Drafts already created on eBay are not touched.</p>
+          <p className="text-xs text-zinc-400">Deleting an import removes it from Opex only. Listings already uploaded to eBay are not touched.</p>
         </section>
       )}
     </main>

@@ -1,20 +1,23 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Product } from "@/lib/types";
 import Calculator from "./Calculator";
 import { csvFileName } from "@/lib/csv";
+import { inferSpecifics, type AspectDef } from "@/lib/specifics";
+import { groupListings, SIZE_LIKE } from "@/lib/groups";
 
-type Aspect = { name: string; required: boolean; values: string[]; freeText?: boolean };
+type Aspect = AspectDef;
 type Sugg = { id: string; name: string; path: string };
 
 export default function Editor({ id, initial, ebayConnected, onChanged }: { id: string; initial: Product; ebayConnected: boolean; onChanged: () => void }) {
   const [p, setP] = useState<Product>(initial);
-  const [editing, setEditing] = useState(false);
+  const editing = true; // everything is always editable; changes autosave
+  const [saved, setSaved] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const first = useRef(true);
   const [aspects, setAspects] = useState<Aspect[]>([]);
   const [sugg, setSugg] = useState<Sugg[]>([]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string; needs?: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [loc, setLoc] = useState({ postalCode: "", country: "US" });
   const set = <K extends keyof Product>(k: K, v: Product[K]) => setP((x) => ({ ...x, [k]: v }));
 
   useEffect(() => {
@@ -22,28 +25,36 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     fetch(`/api/ebay/aspects?categoryId=${p.ebayCategoryId}`).then((r) => r.json()).then((j) => {
       const list: Aspect[] = j.aspects ?? [];
       setAspects(list);
-      setP((x) => {
-        const have = new Set(Object.keys(x.specifics).map((k) => k.toLowerCase()));
-        const add: Record<string, string> = {};
-        for (const a of list) {
-          const hit = Object.entries(x.details ?? {}).find(([k]) => k.toLowerCase() === a.name.toLowerCase());
-          if (!hit || have.has(a.name.toLowerCase())) continue;
-          const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
-          const want = norm(hit[1]);
-          if (a.freeText || a.values.length === 0) { add[a.name] = hit[1]; continue; }
-          const match = a.values.find((v) => norm(v) === want) ?? a.values.find((v) => norm(v) && (want.startsWith(norm(v)) || norm(v).startsWith(want)));
-          if (match) add[a.name] = match;
-        }
-        return Object.keys(add).length ? { ...x, specifics: { ...x.specifics, ...add } } : x;
-      });
-    }).catch(() => setAspects([]));
+      setP((x) => { const add = inferSpecifics(x, list); return Object.keys(add).length ? { ...x, specifics: { ...x.specifics, ...add } } : x; });
+        }).catch(() => setAspects([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.ebayCategoryId]);
 
+  const listings = useMemo(() => groupListings(p), [p]);
   const requiredMissing = useMemo(
     () => aspects.filter((a) => a.required && !p.specifics[a.name] && !p.variationAxes.some((x) => a.name.toLowerCase().includes(x.toLowerCase()))),
     [aspects, p.specifics, p.variationAxes],
   );
+
+  const hideAxes = p.variations.length > 1 ? p.variationAxes.map((x) => x.toLowerCase()) : [];
+  const isAxis = (n: string) => hideAxes.some((x) => n.toLowerCase().includes(x));
+  const specRows = useMemo(() => {
+    const names = Object.keys(p.specifics).filter((k) => !isAxis(k));
+    for (const a of aspects) if (a.required && !isAxis(a.name) && !names.some((n) => n.toLowerCase() === a.name.toLowerCase())) names.push(a.name);
+    return names;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.specifics, aspects, p.variationAxes, p.variations.length]);
+  const addable = aspects.filter((a) => !isAxis(a.name) && !specRows.some((n) => n.toLowerCase() === a.name.toLowerCase()));
+
+  useEffect(() => {
+    if (first.current) { first.current = false; return; }
+    setSaved("saving");
+    const t = setTimeout(async () => {
+      try { const r = await fetch(`/api/import/${id}`, { method: "PATCH", body: JSON.stringify({ product: p }) }); setSaved(r.ok ? "saved" : "error"); }
+      catch { setSaved("error"); }
+    }, 900);
+    return () => clearTimeout(t);
+  }, [p, id]);
 
   async function save() {
     const r = await fetch(`/api/import/${id}`, { method: "PATCH", body: JSON.stringify({ product: p }) });
@@ -53,26 +64,17 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     const r = await fetch(`/api/ebay/category?q=${encodeURIComponent(p.ebayTitle)}`); const j = await r.json();
     setSugg(j.suggestions ?? []); if (j.error) setMsg({ ok: false, text: j.error });
   }
-  async function downloadCsv() {
+  async function downloadCsv(format: "schedule" | "draft" = "schedule") {
     setMsg(null);
     try { await save(); } catch (e) { setMsg({ ok: false, text: (e as Error).message }); return; }
-    const r = await fetch(`/api/import/${id}/csv`);
+    const r = await fetch(`/api/import/${id}/csv?format=${format}`);
     if (!r.ok) { setMsg({ ok: false, text: (await r.json().catch(() => ({}))).error || "Couldn't build the file" }); return; }
+    const n = r.headers.get("X-Listings"), when = r.headers.get("X-Scheduled-For");
     const url = URL.createObjectURL(await r.blob());
     const a = document.createElement("a"); a.href = url; a.download = csvFileName(p); a.click(); URL.revokeObjectURL(url);
-    setMsg({ ok: true, text: "Downloaded. In Seller Hub go to Reports → Uploads → Upload, choose Create new drafts, and upload the file. Drafts appear under Listings → Drafts. Price is left blank for you to set." });
-  }
-  async function create() {
-    setBusy(true); setMsg(null);
-    try {
-      await save();
-      const needsLoc = !!loc.postalCode;
-      const r = await fetch("/api/drafts", { method: "POST", body: JSON.stringify({ id, ...(needsLoc ? { location: loc } : {}) }) });
-      const j = await r.json();
-      if (r.ok) setMsg({ ok: true, text: `API offer${j.offerIds.length > 1 ? "s" : ""} created (${j.offerIds.length}). These do not show in Seller Hub.${j.warnings?.length ? " Note: " + j.warnings.join(" ") : ""}` });
-      else setMsg({ ok: false, text: j.error, needs: j.needs });
-    } catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
-    finally { setBusy(false); onChanged(); }
+    setMsg({ ok: true, text: format === "draft"
+      ? "Downloaded plain drafts (one per variation, no variations grouping). Upload in Seller Hub → Reports → Uploads; they appear under Listings → Drafts."
+      : `Downloaded ${n} listing${n === "1" ? "" : "s"}. Upload it in Seller Hub → Reports → Uploads. They land under Listings → Scheduled and will go live on ${when?.slice(0, 10)} unless you edit or delete them first.` });
   }
 
   const cls = (extra = "") => `w-full rounded border px-2 py-1.5 text-sm ${editing ? "border-zinc-300 bg-white" : "border-transparent bg-transparent"} ${extra}`;
@@ -131,22 +133,37 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
       )}
 
       <div>
-        <span className="text-xs text-zinc-500">Item specifics</span>
-        <div className="grid sm:grid-cols-2 gap-x-3 gap-y-1">
-          {Object.entries(p.specifics).map(([k, v]) => (
-            <label key={k} className="flex items-center gap-2 text-sm"><span className="w-32 shrink-0 text-zinc-500 truncate">{k}</span>
-              <input value={v} readOnly={!editing} onChange={(e) => set("specifics", { ...p.specifics, [k]: e.target.value })} className={cls()} /></label>
-          ))}
-          {requiredMissing.map((a) => (
-            <label key={a.name} className="flex items-center gap-2 text-sm"><span className="w-32 shrink-0 text-red-600 truncate">{a.name} *</span>
-              <input list={`dl-${a.name}`} placeholder="required by eBay" value={p.specifics[a.name] ?? ""} onChange={(e) => set("specifics", { ...p.specifics, [a.name]: e.target.value })} className="w-full rounded border border-red-300 bg-white px-2 py-1.5 text-sm" />
-              <datalist id={`dl-${a.name}`}>{a.values.map((v) => <option key={v} value={v} />)}</datalist></label>
-          ))}
+        <div className="flex items-center justify-between">
+          <span className="text-xs text-zinc-500">Item specifics <span className="text-zinc-400">(pick a suggestion or type your own)</span></span>
+          <span className="text-xs text-zinc-400">{saved === "saving" ? "Saving…" : saved === "saved" ? "Saved" : saved === "error" ? <span className="text-red-600">Couldn&apos;t save</span> : ""}</span>
         </div>
+        <div className="grid sm:grid-cols-2 gap-x-3 gap-y-1">
+          {specRows.map((name) => {
+            const asp = aspects.find((x) => x.name.toLowerCase() === name.toLowerCase());
+            const val = p.specifics[name] ?? "";
+            const need = !!asp?.required && !val;
+            return (
+              <label key={name} className="flex items-center gap-2 text-sm">
+                <span className={`w-32 shrink-0 truncate ${need ? "text-red-600" : "text-zinc-500"}`} title={name}>{name}{asp?.required ? " *" : ""}</span>
+                <input list={`dl-${name}`} value={val} placeholder={need ? "required by eBay" : ""}
+                  onChange={(e) => set("specifics", { ...p.specifics, [name]: e.target.value })}
+                  className={`w-full rounded border px-2 py-1.5 text-sm bg-white ${need ? "border-red-300" : "border-zinc-300"}`} />
+                {asp && asp.values.length > 0 && <datalist id={`dl-${name}`}>{asp.values.map((v) => <option key={v} value={v} />)}</datalist>}
+                <button type="button" title="Remove" onClick={() => { const { [name]: _drop, ...rest } = p.specifics; void _drop; set("specifics", rest); }} className="text-zinc-300 hover:text-red-600">×</button>
+              </label>
+            );
+          })}
+        </div>
+        {addable.length > 0 && (
+          <select value="" onChange={(e) => { if (e.target.value) set("specifics", { ...p.specifics, [e.target.value]: "" }); }} className="mt-2 rounded border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-600">
+            <option value="">+ Add item specific…</option>
+            {addable.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
+          </select>
+        )}
       </div>
 
       {p.variations.length > 0 && (
-        <div className="overflow-x-auto"><span className="text-xs text-zinc-500">Variations ({p.variations.length})</span>
+        <div className="overflow-x-auto"><span className="text-xs text-zinc-500">Variations ({p.variations.length}){listings.length > 1 || listings[0]?.variations.length ? ` · becomes ${listings.length} listing${listings.length === 1 ? "" : "s"}, one per ${p.variationAxes.filter((a) => !SIZE_LIKE.test(a)).join(" / ") || "product"}, with ${p.variationAxes.filter((a) => SIZE_LIKE.test(a)).join(" / ") || "options"} as variations` : ""}</span>
           <table className="w-full text-sm mt-1">
             <thead><tr className="text-left text-zinc-500"><th className="font-normal">ASIN</th>{p.variationAxes.map((a) => <th key={a} className="font-normal">{a}</th>)}<th className="font-normal">Images</th><th className="font-normal">Amazon $</th><th className="font-normal">List $</th><th /></tr></thead>
             <tbody>{p.variations.map((v, i) => (
@@ -172,17 +189,12 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
         <div className={`rounded-lg p-3 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-900" : "bg-red-50 text-red-800"}`}>
           {msg.text}
           {msg.ok && msg.text.startsWith("Downloaded") && <> <a className="underline" target="_blank" href="https://www.ebay.com/sh/reports/uploads">Open Uploads</a></>}
-          {msg.needs === "location" && (
-            <div className="mt-2 flex gap-2"><input placeholder="Postal code" value={loc.postalCode} onChange={(e) => setLoc({ ...loc, postalCode: e.target.value })} className="rounded border border-zinc-300 px-2 py-1" />
-              <input placeholder="US" maxLength={2} value={loc.country} onChange={(e) => setLoc({ ...loc, country: e.target.value.toUpperCase() })} className="w-16 rounded border border-zinc-300 px-2 py-1" />
-              <button onClick={create} className="underline">Create location & retry</button></div>)}
         </div>
       )}
 
-      <div className="flex gap-2 justify-end">
-        <button onClick={async () => { if (editing) { try { await save(); } catch (e) { setMsg({ ok: false, text: (e as Error).message }); return; } } setEditing(!editing); }} className="rounded-lg border border-zinc-300 px-4 py-2 text-sm">{editing ? "Done editing" : "Edit Listing"}</button>
-        <button onClick={create} disabled={busy || !ebayConnected || !p.ebayCategoryId} title="Creates an offer through the API. It will not appear in Seller Hub." className="rounded-lg border border-zinc-300 px-4 py-2 text-sm disabled:opacity-40">{busy ? "Creating…" : "API offer (not in Seller Hub)"}</button>
-        <button onClick={downloadCsv} disabled={busy || !p.ebayCategoryId} className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-40">Download Seller Hub draft file</button>
+      <div className="flex items-center gap-3 justify-end">
+        <button onClick={() => downloadCsv("draft")} className="text-xs text-zinc-500 underline" title="No variations grouping: one plain draft per variation">Plain drafts instead</button>
+        <button onClick={() => downloadCsv("schedule")} disabled={!p.ebayCategoryId} className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-40">Download Seller Hub file</button>
       </div>
     </section>
   );

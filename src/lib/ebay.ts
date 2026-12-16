@@ -110,7 +110,7 @@ export async function categoryAspects(categoryId: string): Promise<Aspect[]> {
   assertOk(res, "Item specifics lookup");
   return (res.json.aspects ?? []).map((a: any) => ({
     name: a.localizedAspectName, required: !!a.aspectConstraint?.aspectRequired,
-    values: (a.aspectValues ?? []).slice(0, 50).map((v: any) => v.localizedValue),
+    values: (a.aspectValues ?? []).slice(0, 400).map((v: any) => v.localizedValue),
     freeText: a.aspectConstraint?.aspectMode === "FREE_TEXT", multi: a.aspectConstraint?.itemToAspectCardinality === "MULTI",
   }));
 }

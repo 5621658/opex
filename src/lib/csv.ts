@@ -1,15 +1,16 @@
 import type { Product } from "./types";
 import { buildDescriptionHtml } from "./mapping";
+import { SELLER } from "./sellerDefaults";
 
 // Seller Hub "Create new drafts" template (Version 0.0.2, US). Header copied from eBay's own download.
-const ACTION = "Action(SiteID=US|Country=US|Currency=USD|Version=1193|CC=UTF-8)";
+export const ACTION = "Action(SiteID=US|Country=US|Currency=USD|Version=1193|CC=UTF-8)";
 const BASE = ["Custom label (SKU)", "Category ID", "Title", "UPC", "Price", "Quantity", "Item photo URL", "Condition ID", "Description", "Format"];
 
-const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
-const sku = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
+export const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+export const sku = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
 
 /** Add the variation's own values (e.g. "Black 7") to the title when they fit in 80 chars and aren't already there. */
-function variantTitle(base: string, values: string[]): string {
+export function variantTitle(base: string, values: string[]): string {
   const extra = values.filter((v) => v && !base.toLowerCase().includes(v.toLowerCase())).join(" ");
   if (!extra || extra.length > 40) return base;
   const room = 80 - extra.length - 1;
@@ -69,7 +70,7 @@ export function buildDraftCsv(p: Product, axisNames: Record<string, string> = {}
   for (const it of items) {
     const m: Record<string, string> = {
       [ACTION]: "Draft", "Custom label (SKU)": it.sku, "Category ID": p.ebayCategoryId, Title: it.title, UPC: it.upc, Price: it.price && Number(it.price) > 0 ? Number(it.price).toFixed(2) : price,
-      Quantity: "1", "Item photo URL": it.photos.join("|"), "Condition ID": "NEW",
+      Quantity: String(SELLER.quantity), "Item photo URL": it.photos.join("|"), "Condition ID": "NEW",
       Description: buildDescriptionHtml({ ...p, ebayTitle: it.title, specifics: it.specifics }).replace(/\s*\r?\n\s*/g, " "),
       Format: "FixedPrice",
     };

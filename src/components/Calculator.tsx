@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Variation } from "@/lib/types";
 
 // Calibrated to a real sale: $54.99 item, free shipping, 10% tax -> order total $60.49, eBay fee $8.84 (14.61% of total).
@@ -21,7 +21,7 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
   const [open, setOpen] = useState(true);
 
   useEffect(() => {
-    setCost(store.get(`calc:${asin}:cost`) ?? ""); setShip(store.get(`calc:${asin}:ship`) ?? "");
+    setCost(store.get(`calc:${asin}:cost`) ?? ""); setShip(store.get(`calc:${asin}:ship`) ?? store.get("calc:lastShip") ?? "");
     setFee(store.get("calc:fee") ?? DEFAULTS.fee); setTax(store.get("calc:tax") ?? DEFAULTS.tax);
     setProfit(store.get("calc:profit") ?? DEFAULTS.profit); setExtra(store.get("calc:extra") ?? DEFAULTS.extra);
     setCustom("");
@@ -33,22 +33,37 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
   const solve = (c: number, profitWanted: number) => (k >= 1 ? 0 : (c + n(ship) + profitWanted) / (1 - k));
   const round99 = (raw: number) => { let s = Math.ceil(raw) - 0.01; if (s < raw) s += 1; return s; };
 
-  const breakEven = solve(n(cost), 0);
-  const suggested = round99(solve(n(cost), n(profit)));
+  // cost you typed, else Amazon's price (plus your extra %)
+  const effCost = n(cost) > 0 ? n(cost) : amazonPrice ? amazonPrice * extraF : 0;
+  const breakEven = solve(effCost, 0);
+  const suggested = round99(solve(effCost, n(profit)));
   const list = custom !== "" ? n(custom) : suggested;
-  const feeAmt = k * list, net = list - feeAmt - n(ship) - n(cost);
-  const ready = n(cost) > 0;
+  const feeAmt = k * list, net = list - feeAmt - n(ship) - effCost;
+  const ready = effCost > 0;
 
   // Variation mode: Amazon prices differ between variations, so each one gets its own list price.
   const known = variations.map((v) => v.price).filter((x): x is number => typeof x === "number");
   const varMode = variations.length > 1 && new Set(known).size > 1;
   const varPrices = variations.map((v) => {
-    const c = typeof v.price === "number" ? v.price * extraF : n(cost);
+    const c = typeof v.price === "number" ? v.price * extraF : effCost;
     return c > 0 ? round99(solve(c, n(profit))) : undefined;
   });
   const priced = varPrices.filter((x): x is number => x !== undefined);
   const noAmazonPrice = variations.filter((v) => typeof v.price !== "number").length;
   const unpriced = varPrices.filter((x) => x === undefined).length;
+
+  // Fill prices automatically the first time a product opens with no prices set (needs a shipping label cost).
+  const auto = useRef("");
+  useEffect(() => {
+    if (auto.current === asin || n(ship) <= 0) return;
+    if (varMode) {
+      if (variations.some((v) => v.listPrice)) { auto.current = asin; return; }
+      if (priced.length) { auto.current = asin; onApplyVariations(varPrices.map((x) => x?.toFixed(2))); }
+    } else if (effCost > 0) {
+      auto.current = asin; if (!price) onUse(suggested.toFixed(2));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asin, ship, effCost, varMode, priced.length]);
 
   const inp = "w-full rounded border border-zinc-300 px-2 py-1.5 text-sm";
   return (
@@ -58,8 +73,8 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
       </button>
       {open && (<>
         <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs text-zinc-500">
-          <label>{varMode ? "Your cost (if no Amazon price)" : "Your cost"}<input inputMode="decimal" value={cost} onChange={(e) => upd(`calc:${asin}:cost`, setCost)(e.target.value)} placeholder="37.34" className={inp} /></label>
-          <label>Shipping label<input inputMode="decimal" value={ship} onChange={(e) => upd(`calc:${asin}:ship`, setShip)(e.target.value)} placeholder="7.53" className={inp} /></label>
+          <label>{varMode ? "Your cost (if no Amazon price)" : "Your cost"}<input inputMode="decimal" value={cost} onChange={(e) => upd(`calc:${asin}:cost`, setCost)(e.target.value)} placeholder={effCost ? effCost.toFixed(2) : "37.34"} className={inp} /></label>
+          <label>Shipping label<input inputMode="decimal" value={ship} onChange={(e) => { upd(`calc:${asin}:ship`, setShip)(e.target.value); store.set("calc:lastShip", e.target.value); }} placeholder="7.53" className={inp} /></label>
           <label>Target profit $<input inputMode="decimal" value={profit} onChange={(e) => upd("calc:profit", setProfit)(e.target.value)} className={inp} /></label>
           <label>eBay fee %<input inputMode="decimal" value={fee} onChange={(e) => upd("calc:fee", setFee)(e.target.value)} className={inp} /></label>
           <label>Sales tax %<input inputMode="decimal" value={tax} onChange={(e) => upd("calc:tax", setTax)(e.target.value)} className={inp} /></label>
@@ -76,7 +91,7 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
             )}
             {noAmazonPrice > 0 && (
               <p className="text-xs text-amber-700">
-                Amazon showed no price for {noAmazonPrice} of {variations.length} variations{unpriced ? `, and ${unpriced} of those have no cost to use. Enter your cost above` : n(cost) > 0 ? `. They use your cost of ${money(n(cost))}` : ""}. Check those rows in the table.
+                Amazon showed no price for {noAmazonPrice} of {variations.length} variations{unpriced ? `, and ${unpriced} of those have no cost to use. Enter your cost above` : effCost > 0 ? `. They use ${n(cost) > 0 ? "your cost" : "the Amazon price"} of ${money(effCost)}` : ""}. Check those rows in the table.
               </p>
             )}
             <div className="flex items-center gap-3">
@@ -92,7 +107,7 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs text-zinc-500">Or try a price <input inputMode="decimal" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder={suggested.toFixed(2)} className="ml-1 w-24 rounded border border-zinc-300 px-2 py-1 text-sm text-zinc-900" /></label>
-              <span className="text-zinc-600">fees {money(feeAmt)} · label {money(n(ship))} · cost {money(n(cost))} → <b className={net < 0 ? "text-red-700" : "text-emerald-700"}>net {money(net)}</b>{n(cost) > 0 && <> ({((net / n(cost)) * 100).toFixed(0)}% return)</>}</span>
+              <span className="text-zinc-600">fees {money(feeAmt)} · label {money(n(ship))} · cost {money(effCost)} → <b className={net < 0 ? "text-red-700" : "text-emerald-700"}>net {money(net)}</b>{effCost > 0 && <> ({((net / effCost) * 100).toFixed(0)}% return)</>}</span>
             </div>
             <div className="flex items-center gap-3">
               <button onClick={() => onUse(list.toFixed(2))} disabled={list <= 0} className="rounded-lg bg-zinc-900 text-white px-3 py-1.5 text-xs disabled:opacity-40">Use {money(list)} in draft file</button>
