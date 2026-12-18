@@ -93,6 +93,36 @@ function assertOk(res: { status: number; json: any }, what: string) {
   if (res.status >= 400) throw new EbayError(`${what}: ${ebayMessage(res.json)}`, res.json, res.status);
 }
 
+// ---------------- Competition research (active listings only; eBay's sold-items API is restricted) ----------------
+export type ActiveStats = {
+  query: string; byGtin: boolean; total: number; matched: number;
+  prices: number[];  // landed prices (item + shipping) of the matching listings, sorted low to high
+  cheapest: { title: string; price: number; url: string; seller: string }[];
+};
+const STOP = new Set(["the", "and", "for", "with", "of", "in", "to", "a", "an", "pack", "set", "new", "by", "from", "inch", "pcs", "piece", "pieces"]);
+
+export async function searchActive(q: string, gtin?: string): Promise<ActiveStats> {
+  const token = await appToken();
+  const run = async (params: Record<string, string>) => {
+    const qs = new URLSearchParams({ limit: "200", filter: "conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US", ...params });
+    const res = await call(`/buy/browse/v1/item_summary/search?${qs}`, { token, lang: false });
+    assertOk(res, "eBay search");
+    return { total: Number(res.json.total ?? 0), items: (res.json.itemSummaries ?? []) as any[] };
+  };
+  let r = gtin ? await run({ gtin }) : null;
+  const byGtin = !!r && r.items.length > 0;
+  if (!byGtin) r = await run({ q: q.slice(0, 100) });
+  const tokens = q.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 2 && !STOP.has(t));
+  const rows = r!.items.map((i) => {
+    const ship = Number(i.shippingOptions?.[0]?.shippingCost?.value ?? 0);
+    return { title: String(i.title ?? ""), price: Number(i.price?.value ?? 0) + (Number.isFinite(ship) ? ship : 0), url: String(i.itemWebUrl ?? ""), seller: String(i.seller?.username ?? "") };
+  }).filter((x) => x.price > 0);
+  // keywords are fuzzy: keep listings whose title contains most of the search words (GTIN matches are exact)
+  const keep = byGtin ? rows : rows.filter((x) => { const t = x.title.toLowerCase(); return tokens.length === 0 || tokens.filter((w) => t.includes(w)).length / tokens.length >= 0.6; });
+  keep.sort((a, b) => a.price - b.price);
+  return { query: byGtin ? `UPC ${gtin}` : q, byGtin, total: r!.total, matched: keep.length, prices: keep.map((x) => x.price), cheapest: keep.slice(0, 5) };
+}
+
 // ---------------- Taxonomy ----------------
 export type CategorySuggestion = { id: string; name: string; path: string };
 export async function suggestCategories(query: string): Promise<CategorySuggestion[]> {

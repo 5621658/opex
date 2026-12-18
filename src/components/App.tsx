@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Product } from "@/lib/types";
 import Editor from "./Editor";
+import Research from "./Research";
 
 type Row = { id: string; asin: string; status: string; error?: string; draftStatus: string; createdAt: string; sourceUrl: string; title: string; thumb: string | null; offerIds: string[] };
 const STAGES = [
@@ -12,7 +13,7 @@ const STAGES = [
 ] as const;
 
 export default function App() {
-  const [tab, setTab] = useState<"import" | "history">("import");
+  const [tab, setTab] = useState<"import" | "research" | "history">("import");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<string | null>(null);
@@ -77,6 +78,7 @@ export default function App() {
 
       <nav className="flex gap-2">
         <button className={tabCls("import")} onClick={() => setTab("import")}>Import</button>
+        <button className={tabCls("research")} onClick={() => setTab("research")}>Research</button>
         <button className={tabCls("history")} onClick={() => { setTab("history"); loadHistory(); }}>History{rows.length ? ` (${rows.length})` : ""}</button>
       </nav>
 
@@ -107,6 +109,8 @@ export default function App() {
           {!current && !busy && !error && <p className="text-sm text-zinc-400">Paste a product link above. Previous imports are in the History tab.</p>}
         </>
       )}
+
+      {tab === "research" && <Research onImport={(u) => { setUrl(u); setTab("import"); }} />}
 
       {tab === "history" && (
         <section className="space-y-3">
