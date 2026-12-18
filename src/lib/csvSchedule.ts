@@ -1,10 +1,11 @@
 import type { Product, Variation } from "./types";
 import { buildDescriptionHtml } from "./mapping";
-import { groupListings } from "./groups";
+import { groupListings, SIZE_LIKE } from "./groups";
 import { SELLER } from "./sellerDefaults";
 import { ACTION, cell, sku, variantTitle } from "./csv";
+import { splitWidths } from "./shoeSize";
 
-export type AspectInfo = { name: string; required: boolean };
+export type AspectInfo = { name: string; required: boolean; values?: string[]; freeText?: boolean };
 
 /** eBay allows scheduling up to 3 weeks ahead; we use the far end so nothing goes live before you've reviewed it. */
 export function scheduleTime(now = new Date()): string {
@@ -25,7 +26,8 @@ const NA_OK = /^(upc|ean|isbn|mpn|gtin)$/i;
  * Seller Hub "Create or Schedule new listings" file. One listing per color; sizes are the variations inside it.
  * Rows are Scheduled (not live) until their start date, so they show up under Listings > Scheduled for review.
  */
-export function buildScheduleCsv(p: Product, axisNames: Record<string, string> = {}, aspects?: AspectInfo[]) {
+export function buildScheduleCsv(p0: Product, axisNames0: Record<string, string> = {}, aspects?: AspectInfo[]) {
+  const { p, axisNames } = splitWidths(p0, axisNames0, aspects);
   const axis = (a: string) => axisNames[a] ?? a;
   const canon = aspects ? new Map(aspects.map((a) => [a.name.toLowerCase(), a.name])) : null;
   const problems: string[] = [];
@@ -99,6 +101,14 @@ export function buildScheduleCsv(p: Product, axisNames: Record<string, string> =
     }
   }
 
+  // eBay rejects a variation value that isn't on its list for that field (e.g. "7 Wide" for US Shoe Size): say so before upload
+  for (const a of p.variationAxes.filter((x) => SIZE_LIKE.test(x))) {
+    const asp = aspects?.find((x) => x.name === axis(a));
+    if (!asp?.values?.length || asp.freeText || asp.values.length >= 400) continue;
+    const ok = new Set(asp.values.map((v) => v.toLowerCase()));
+    const bad = [...new Set(p.variations.map((v) => v.attributes[a]).filter((v) => v && !ok.has(trait(v).toLowerCase())))];
+    if (bad.length) problems.push(`eBay doesn't accept these ${axis(a)} values: ${bad.slice(0, 6).join(", ")}${bad.length > 6 ? "…" : ""}. Fix them in Variations.`);
+  }
   if (!p.ebayCategoryId) problems.push("Pick an eBay category first.");
   if (noPrice) problems.push(`Set a list price for ${noPrice} item${noPrice === 1 ? "" : "s"} (use the calculator, then Apply to all).`);
   if (missingReq.size) problems.push(`eBay requires these item specifics: ${[...missingReq].join(", ")}.`);
