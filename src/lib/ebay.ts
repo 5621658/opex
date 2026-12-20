@@ -98,6 +98,7 @@ export type ActiveStats = {
   query: string; byGtin: boolean; total: number; matched: number;
   prices: number[];  // landed prices (item + shipping) of the matching listings, sorted low to high
   cheapest: { title: string; price: number; url: string; seller: string }[];
+  categories: { id: string; name: string; count: number }[];   // where the matching listings are filed, most common first
 };
 const STOP = new Set(["the", "and", "for", "with", "of", "in", "to", "a", "an", "pack", "set", "new", "by", "from", "inch", "pcs", "piece", "pieces"]);
 
@@ -115,12 +116,17 @@ export async function searchActive(q: string, gtin?: string): Promise<ActiveStat
   const tokens = q.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 2 && !STOP.has(t));
   const rows = r!.items.map((i) => {
     const ship = Number(i.shippingOptions?.[0]?.shippingCost?.value ?? 0);
-    return { title: String(i.title ?? ""), price: Number(i.price?.value ?? 0) + (Number.isFinite(ship) ? ship : 0), url: String(i.itemWebUrl ?? ""), seller: String(i.seller?.username ?? "") };
+    const catId = String(i.leafCategoryIds?.[0] ?? i.categories?.[0]?.categoryId ?? "");
+    const catName = String((i.categories ?? []).find((c: any) => String(c.categoryId) === catId)?.categoryName ?? "");
+    return { title: String(i.title ?? ""), price: Number(i.price?.value ?? 0) + (Number.isFinite(ship) ? ship : 0), url: String(i.itemWebUrl ?? ""), seller: String(i.seller?.username ?? ""), catId, catName };
   }).filter((x) => x.price > 0);
   // keywords are fuzzy: keep listings whose title contains most of the search words (GTIN matches are exact)
   const keep = byGtin ? rows : rows.filter((x) => { const t = x.title.toLowerCase(); return tokens.length === 0 || tokens.filter((w) => t.includes(w)).length / tokens.length >= 0.6; });
   keep.sort((a, b) => a.price - b.price);
-  return { query: byGtin ? `UPC ${gtin}` : q, byGtin, total: r!.total, matched: keep.length, prices: keep.map((x) => x.price), cheapest: keep.slice(0, 5) };
+  const votes = new Map<string, { id: string; name: string; count: number }>();
+  for (const x of keep) if (x.catId) { const v = votes.get(x.catId) ?? { id: x.catId, name: x.catName, count: 0 }; v.count++; if (!v.name) v.name = x.catName; votes.set(x.catId, v); }
+  const categories = [...votes.values()].sort((a, b) => b.count - a.count).slice(0, 4);
+  return { query: byGtin ? `UPC ${gtin}` : q, byGtin, total: r!.total, matched: keep.length, prices: keep.map((x) => x.price), cheapest: keep.slice(0, 5).map(({ title, price, url, seller }) => ({ title, price, url, seller })), categories };
 }
 
 // ---------------- Taxonomy ----------------
@@ -134,12 +140,13 @@ export async function suggestCategories(query: string): Promise<CategorySuggesti
   }));
 }
 
-export type Aspect = { name: string; required: boolean; values: string[]; freeText: boolean; multi: boolean };
+export type Aspect = { name: string; required: boolean; recommended: boolean; selectionOnly: boolean; values: string[]; freeText: boolean; multi: boolean };
 export async function categoryAspects(categoryId: string): Promise<Aspect[]> {
   const res = await call(`/commerce/taxonomy/v1/category_tree/0/get_item_aspects_for_category?category_id=${encodeURIComponent(categoryId)}`, { token: await appToken(), lang: false });
   assertOk(res, "Item specifics lookup");
   return (res.json.aspects ?? []).map((a: any) => ({
     name: a.localizedAspectName, required: !!a.aspectConstraint?.aspectRequired,
+    recommended: a.aspectConstraint?.aspectUsage === "RECOMMENDED", selectionOnly: a.aspectConstraint?.aspectMode === "SELECTION_ONLY",
     values: (a.aspectValues ?? []).slice(0, 400).map((v: any) => v.localizedValue),
     freeText: a.aspectConstraint?.aspectMode === "FREE_TEXT", multi: a.aspectConstraint?.itemToAspectCardinality === "MULTI",
   }));

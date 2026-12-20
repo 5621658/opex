@@ -1,6 +1,6 @@
 import type { Product } from "./types";
 
-export type AspectDef = { name: string; required: boolean; values: string[]; freeText?: boolean; multi?: boolean };
+export type AspectDef = { name: string; required: boolean; recommended?: boolean; selectionOnly?: boolean; values: string[]; freeText?: boolean; multi?: boolean };
 
 const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, "");
 const clean = (t: string) => t.replace(/\s+/g, " ").replace(/^[\s:,;\-–]+|[\s:,;\-–]+$/g, "").trim();
@@ -145,4 +145,15 @@ export function inferSpecifics(p: Product, aspects: AspectDef[]): Record<string,
     if (v) out[a.name] = v;
   }
   return out;
+}
+
+/** Match a typed/Amazon value to eBay's own wording for a pick-from-the-list field ("Women's" -> "Women"). Undefined when nothing fits. */
+export function snapToAllowed(values: string[], raw: string): string | undefined {
+  const n = norm(raw); if (!n) return undefined;
+  const base = (x: string) => norm(x).replace(/s$/, "");
+  const exact = values.find((v) => norm(v) === n) ?? values.find((v) => base(v) === base(raw));
+  if (exact) return exact;
+  // only widen when eBay's value merely adds words to ours ("Round" -> "Round Toe"); never narrow ("Faux Leather" must not become "Leather")
+  const near = n.length >= 3 ? values.filter((v) => norm(v).startsWith(n) || norm(v).endsWith(n)) : [];
+  return near.length === 1 ? near[0] : undefined;
 }

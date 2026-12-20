@@ -1,16 +1,6 @@
 import type { Product } from "./types";
 
-const FLUFF = /\b(amazon'?s? choice|best seller|#1|new arrival|limited time|free shipping|hot sale)\b/gi;
-
-/** Deterministic eBay title (<= 80 chars): brand first, trimmed at a word boundary. No invented words. */
-export function buildEbayTitle(p: Pick<Product, "title" | "brand">): string {
-  let t = p.title.replace(FLUFF, "").replace(/\s+/g, " ").replace(/[()\[\]{}]/g, "").trim();
-  if (p.brand && !t.toLowerCase().startsWith(p.brand.toLowerCase())) t = `${p.brand} ${t}`;
-  if (t.length <= 80) return t;
-  const cut = t.slice(0, 80);
-  const i = cut.lastIndexOf(" ");
-  return (i > 40 ? cut.slice(0, i) : cut).replace(/[,\-–|:;/]+$/, "").trim();
-}
+export { buildEbayTitle } from "./title";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 

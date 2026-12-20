@@ -4,8 +4,9 @@ import { groupListings, SIZE_LIKE } from "./groups";
 import { SELLER } from "./sellerDefaults";
 import { ACTION, cell, sku, variantTitle } from "./csv";
 import { splitWidths } from "./shoeSize";
+import { snapToAllowed } from "./specifics";
 
-export type AspectInfo = { name: string; required: boolean; values?: string[]; freeText?: boolean };
+export type AspectInfo = { name: string; required: boolean; values?: string[]; freeText?: boolean; selectionOnly?: boolean };
 
 /** eBay allows scheduling up to 3 weeks ahead; we use the far end so nothing goes live before you've reviewed it. */
 export function scheduleTime(now = new Date()): string {
@@ -30,6 +31,8 @@ export function buildScheduleCsv(p0: Product, axisNames0: Record<string, string>
   const { p, axisNames } = splitWidths(p0, axisNames0, aspects);
   const axis = (a: string) => axisNames[a] ?? a;
   const canon = aspects ? new Map(aspects.map((a) => [a.name.toLowerCase(), a.name])) : null;
+  const aspByName = new Map((aspects ?? []).map((a) => [a.name, a]));
+  const warnings: string[] = [];
   const problems: string[] = [];
   const when = scheduleTime();
   const listings = groupListings(p);
@@ -57,7 +60,14 @@ export function buildScheduleCsv(p0: Product, axisNames0: Record<string, string>
     const specifics: Record<string, string> = {};
     for (const [k, v] of Object.entries(raw)) {
       const name = canon ? canon.get(k.toLowerCase()) : k;
-      if (name && v) specifics[name] = v.slice(0, 65);
+      if (!name || !v) continue;
+      // pick-from-the-list fields must use eBay's exact wording; a value that doesn't fit is left out (and reported) instead of failing the listing
+      const asp = aspByName.get(name);
+      if (asp?.selectionOnly && !asp.freeText && asp.values?.length && asp.values.length < 400) {
+        const snapped = snapToAllowed(asp.values, v);
+        if (!snapped) { if (!warnings.includes(`${name}: ${v}`)) warnings.push(`${name}: ${v}`); continue; }
+        specifics[name] = snapped.slice(0, 65);
+      } else specifics[name] = v.slice(0, 65);
     }
     const traitNames = new Set(children.length ? l.sizeAxes.map((a) => axis(a).toLowerCase()) : []);
     for (const a of aspects ?? []) {
@@ -115,5 +125,5 @@ export function buildScheduleCsv(p0: Product, axisNames0: Record<string, string>
 
   const header = [ACTION, ...COLS, ...specCols.map((k) => `C:${k}`)];
   const csv = [header.map(cell).join(","), ...rows.map((r) => header.map((h) => cell(r[h] ?? "")).join(","))].join("\r\n") + "\r\n";
-  return { csv, problems, listings: listings.length, scheduledFor: when };
+  return { csv, warnings, problems, listings: listings.length, scheduledFor: when };
 }

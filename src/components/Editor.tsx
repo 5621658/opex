@@ -5,6 +5,8 @@ import Calculator from "./Calculator";
 import { csvFileName } from "@/lib/csv";
 import { inferSpecifics, type AspectDef } from "@/lib/specifics";
 import { groupListings, SIZE_LIKE } from "@/lib/groups";
+import ListingCheck from "./ListingCheck";
+import { snapToAllowed } from "@/lib/specifics";
 
 type Aspect = AspectDef;
 type Sugg = { id: string; name: string; path: string };
@@ -25,7 +27,16 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     fetch(`/api/ebay/aspects?categoryId=${p.ebayCategoryId}`).then((r) => r.json()).then((j) => {
       const list: Aspect[] = j.aspects ?? [];
       setAspects(list);
-      setP((x) => { const add = inferSpecifics(x, list); return Object.keys(add).length ? { ...x, specifics: { ...x.specifics, ...add } } : x; });
+      setP((x) => {
+        const add = inferSpecifics(x, list);
+        const next: Record<string, string> = { ...x.specifics, ...add };
+        // pick-from-the-list fields must use eBay's exact wording ("Women's" -> "Women")
+        for (const a of list) {
+          const k = Object.keys(next).find((n) => n.toLowerCase() === a.name.toLowerCase());
+          if (k && next[k] && a.selectionOnly && !a.freeText && a.values.length && a.values.length < 400) { const sn = snapToAllowed(a.values, next[k]); if (sn && sn !== next[k]) next[k] = sn; }
+        }
+        return JSON.stringify(next) === JSON.stringify(x.specifics) ? x : { ...x, specifics: next };
+      });
         }).catch(() => setAspects([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.ebayCategoryId]);
@@ -40,7 +51,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
   const isAxis = (n: string) => hideAxes.some((x) => n.toLowerCase().includes(x));
   const specRows = useMemo(() => {
     const names = Object.keys(p.specifics).filter((k) => !isAxis(k));
-    for (const a of aspects) if (a.required && !isAxis(a.name) && !names.some((n) => n.toLowerCase() === a.name.toLowerCase())) names.push(a.name);
+    for (const a of aspects) if ((a.required || a.recommended) && !isAxis(a.name) && !names.some((n) => n.toLowerCase() === a.name.toLowerCase())) names.push(a.name);
     return names;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.specifics, aspects, p.variationAxes, p.variations.length]);
@@ -70,11 +81,13 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
     const r = await fetch(`/api/import/${id}/csv?format=${format}`);
     if (!r.ok) { setMsg({ ok: false, text: (await r.json().catch(() => ({}))).error || "Couldn't build the file" }); return; }
     const n = r.headers.get("X-Listings"), when = r.headers.get("X-Scheduled-For");
+    let left: string[] = []; try { left = JSON.parse(decodeURIComponent(r.headers.get("X-Warnings") || "[]")); } catch { /* ignore */ }
+    const leftText = left.length ? ` Left out because eBay's list has no matching value: ${left.join("; ")}.` : "";
     const url = URL.createObjectURL(await r.blob());
     const a = document.createElement("a"); a.href = url; a.download = csvFileName(p); a.click(); URL.revokeObjectURL(url);
     setMsg({ ok: true, text: format === "draft"
       ? "Downloaded plain drafts (one per variation, no variations grouping). Upload in Seller Hub → Reports → Uploads; they appear under Listings → Drafts."
-      : `Downloaded ${n} listing${n === "1" ? "" : "s"}. Upload it in Seller Hub → Reports → Uploads. They land under Listings → Scheduled and will go live on ${when?.slice(0, 10)} unless you edit or delete them first.` });
+      : `Downloaded ${n} listing${n === "1" ? "" : "s"}. Upload it in Seller Hub → Reports → Uploads. They land under Listings → Scheduled and will go live on ${when?.slice(0, 10)} unless you edit or delete them first.${leftText}` });
   }
 
   const cls = (extra = "") => `w-full rounded border px-2 py-1.5 text-sm ${editing ? "border-zinc-300 bg-white" : "border-transparent bg-transparent"} ${extra}`;
@@ -102,6 +115,8 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
         <span className="text-xs text-zinc-500">eBay title <span className={p.ebayTitle.length > 80 ? "text-red-600" : ""}>({p.ebayTitle.length}/80)</span></span>
         <input value={p.ebayTitle} readOnly={!editing} maxLength={80} onChange={(e) => set("ebayTitle", e.target.value)} className={cls("text-base font-medium")} />
       </label>
+
+      <ListingCheck p={p} aspects={aspects} onUseCategory={(c) => setP((x) => ({ ...x, ebayCategoryId: c.id, ebayCategoryName: c.name || x.ebayCategoryName }))} />
 
       <div className="grid sm:grid-cols-2 gap-3">
         <label className="block"><span className="text-xs text-zinc-500">Brand</span>
@@ -142,12 +157,13 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
             const asp = aspects.find((x) => x.name.toLowerCase() === name.toLowerCase());
             const val = p.specifics[name] ?? "";
             const need = !!asp?.required && !val;
+            const rec = !!asp?.recommended && !asp?.required && !val;
             return (
               <label key={name} className="flex items-center gap-2 text-sm">
-                <span className={`w-32 shrink-0 truncate ${need ? "text-red-600" : "text-zinc-500"}`} title={name}>{name}{asp?.required ? " *" : ""}</span>
-                <input list={`dl-${name}`} value={val} placeholder={need ? "required by eBay" : ""}
+                <span className={`w-32 shrink-0 truncate ${need ? "text-red-600" : rec ? "text-amber-600" : "text-zinc-500"}`} title={name}>{name}{asp?.required ? " *" : ""}</span>
+                <input list={`dl-${name}`} value={val} placeholder={need ? "required by eBay" : rec ? "recommended" : ""}
                   onChange={(e) => set("specifics", { ...p.specifics, [name]: e.target.value })}
-                  className={`w-full rounded border px-2 py-1.5 text-sm bg-white ${need ? "border-red-300" : "border-zinc-300"}`} />
+                  className={`w-full rounded border px-2 py-1.5 text-sm bg-white ${need ? "border-red-300" : rec ? "border-amber-300" : "border-zinc-300"}`} />
                 {asp && asp.values.length > 0 && <datalist id={`dl-${name}`}>{asp.values.map((v) => <option key={v} value={v} />)}</datalist>}
                 <button type="button" title="Remove" onClick={() => { const { [name]: _drop, ...rest } = p.specifics; void _drop; set("specifics", rest); }} className="text-zinc-300 hover:text-red-600">×</button>
               </label>

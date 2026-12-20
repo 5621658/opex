@@ -34,5 +34,5 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 
   const out = buildScheduleCsv(p, axisNames, aspects);
   if (out.problems.length) return Response.json({ error: out.problems.join(" ") }, { status: 400 });
-  return new Response(out.csv, { headers: { ...headers, "X-Listings": String(out.listings), "X-Scheduled-For": out.scheduledFor } });
+  return new Response(out.csv, { headers: { ...headers, "X-Listings": String(out.listings), "X-Scheduled-For": out.scheduledFor, "X-Warnings": encodeURIComponent(JSON.stringify(out.warnings)) } });
 }
