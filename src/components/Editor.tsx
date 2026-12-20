@@ -8,6 +8,7 @@ import { groupListings, SIZE_LIKE } from "@/lib/groups";
 import ListingCheck from "./ListingCheck";
 import { snapToAllowed } from "@/lib/specifics";
 import { SELLER } from "@/lib/sellerDefaults";
+import { expandSizeRanges, hasSizeRanges } from "@/lib/shoeSize";
 
 type Aspect = AspectDef;
 type Sugg = { id: string; name: string; path: string };
@@ -52,9 +53,10 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
   // what eBay counts toward your monthly listing limit: price x quantity, for every variation
   const listValue = useMemo(() => {
     const priceOf = (x?: { listPrice?: string }) => Number(x?.listPrice || p.price || 0) || 0;
-    const items = p.variations.length > 1 ? p.variations : [undefined];
+    const ex = expandSizeRanges(p).variations;
+    const items: ({ listPrice?: string } | undefined)[] = ex.length > 1 ? ex : [undefined];
     return { total: items.reduce((a, v) => a + priceOf(v) * SELLER.quantity, 0), units: items.length * SELLER.quantity };
-  }, [p.variations, p.price]);
+  }, [p, p.price]);
   const requiredMissing = useMemo(
     () => aspects.filter((a) => a.required && !p.specifics[a.name] && !p.variationAxes.some((x) => a.name.toLowerCase().includes(x.toLowerCase()))),
     [aspects, p.specifics, p.variationAxes],
@@ -207,6 +209,7 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
               </div>
             );
           })}
+          {hasSizeRanges(p) && <p className="mt-2 text-xs text-zinc-500">Sizes like &quot;5-6&quot; aren&apos;t valid on eBay, so the file splits each range into single sizes (5, 5.5, 6) with the same price.</p>}
           {undo && <p className="mt-2 text-xs text-zinc-600">Removed {undo.label}. <button className="underline text-blue-700" onClick={() => { set("variations", undo.vars); setUndo(null); }}>Undo</button></p>}
           <table className="w-full text-sm mt-1">
             <thead><tr className="text-left text-zinc-500"><th className="font-normal">ASIN</th>{p.variationAxes.map((a) => <th key={a} className="font-normal">{a}</th>)}<th className="font-normal">Images</th><th className="font-normal">Amazon $</th><th className="font-normal">List $</th><th /></tr></thead>

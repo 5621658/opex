@@ -3,7 +3,7 @@ import { buildDescriptionHtml } from "./mapping";
 import { groupListings, SIZE_LIKE } from "./groups";
 import { SELLER } from "./sellerDefaults";
 import { ACTION, cell, sku, variantTitle } from "./csv";
-import { splitWidths } from "./shoeSize";
+import { splitWidths, expandSizeRanges } from "./shoeSize";
 import { snapToAllowed } from "./specifics";
 
 export type AspectInfo = { name: string; required: boolean; values?: string[]; freeText?: boolean; selectionOnly?: boolean };
@@ -28,7 +28,7 @@ const NA_OK = /^(upc|ean|isbn|mpn|gtin)$/i;
  * Rows are Scheduled (not live) until their start date, so they show up under Listings > Scheduled for review.
  */
 export function buildScheduleCsv(p0: Product, axisNames0: Record<string, string> = {}, aspects?: AspectInfo[]) {
-  const { p, axisNames } = splitWidths(p0, axisNames0, aspects);
+  const { p, axisNames } = splitWidths(expandSizeRanges(p0, aspects), axisNames0, aspects);
   const axis = (a: string) => axisNames[a] ?? a;
   const canon = aspects ? new Map(aspects.map((a) => [a.name.toLowerCase(), a.name])) : null;
   const aspByName = new Map((aspects ?? []).map((a) => [a.name, a]));

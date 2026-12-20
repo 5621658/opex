@@ -49,3 +49,38 @@ export function splitWidths(p: Product, axisNames: Record<string, string>, aspec
       variations: p.variations.map((v, i) => ({ ...v, attributes: { ...v.attributes, [sizeAxis]: parsed[i]!.size, Width: label(eff[i]) } })) },
   };
 }
+
+// Amazon sometimes lists a shoe size as a range ("5-6", "7-8"). eBay only takes single sizes, so a range becomes each size it covers
+// (5-6 -> 5, 5.5, 6), each as its own variation with the same price and photos. If eBay's list is known, sizes it doesn't have are dropped.
+const RANGE_RE = /^(\d{1,2}(?:\.\d)?)\s*(?:-|–|to)\s*(\d{1,2}(?:\.\d)?)$/i;
+const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+export function hasSizeRanges(p: Product): boolean {
+  const ax = p.variationAxes.find((a) => /^size$|shoe size/i.test(a));
+  return !!ax && p.variations.some((v) => RANGE_RE.test((v.attributes[ax] ?? "").trim()));
+}
+export function expandSizeRanges(p: Product, aspects?: Aspect[]): Product {
+  const ax = p.variationAxes.find((a) => /^size$|shoe size/i.test(a));
+  if (!ax || !hasSizeRanges(p)) return p;
+  const asp = aspects?.find((a) => /^(us )?shoe size$|^size$/i.test(a.name) && a.values?.length);
+  const allowed = asp?.values && asp.values.length < 400 ? new Set(asp.values.map((v) => v.trim().toLowerCase())) : null;
+  const out: Product["variations"] = []; const seen = new Set<string>();
+  for (const v of p.variations) {
+    const m = (v.attributes[ax] ?? "").trim().match(RANGE_RE);
+    let sizes = [v.attributes[ax]];
+    if (m) {
+      const a = Number(m[1]), b = Number(m[2]);
+      if (b > a && b - a <= 4) {
+        const all: string[] = []; for (let x = a; x <= b + 1e-9; x += 0.5) all.push(fmt(x));
+        const ok = allowed ? all.filter((s) => allowed.has(s.toLowerCase())) : all;
+        if (ok.length) sizes = ok;
+      }
+    }
+    sizes.forEach((s, i) => {
+      const attributes = { ...v.attributes, [ax]: s };
+      const key = p.variationAxes.map((a) => attributes[a]).join("|");
+      if (seen.has(key)) return; seen.add(key);
+      out.push(sizes.length === 1 ? { ...v, attributes } : { ...v, attributes, asin: `${v.asin ?? p.asin}-${s}`, upc: i === 0 ? v.upc : undefined });
+    });
+  }
+  return { ...p, variations: out };
+}
