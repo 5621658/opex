@@ -7,6 +7,7 @@ import { inferSpecifics, type AspectDef } from "@/lib/specifics";
 import { groupListings, SIZE_LIKE } from "@/lib/groups";
 import ListingCheck from "./ListingCheck";
 import { snapToAllowed } from "@/lib/specifics";
+import { SELLER } from "@/lib/sellerDefaults";
 
 type Aspect = AspectDef;
 type Sugg = { id: string; name: string; path: string };
@@ -42,6 +43,18 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
   }, [p.ebayCategoryId]);
 
   const listings = useMemo(() => groupListings(p), [p]);
+  const [undo, setUndo] = useState<{ vars: Product["variations"]; label: string } | null>(null);
+  function removeWhere(axis: string, value: string) {
+    const keep = p.variations.filter((v) => v.attributes[axis] !== value);
+    setUndo({ vars: p.variations, label: `${axis} ${value} (${p.variations.length - keep.length} removed)` });
+    set("variations", keep);
+  }
+  // what eBay counts toward your monthly listing limit: price x quantity, for every variation
+  const listValue = useMemo(() => {
+    const priceOf = (x?: { listPrice?: string }) => Number(x?.listPrice || p.price || 0) || 0;
+    const items = p.variations.length > 1 ? p.variations : [undefined];
+    return { total: items.reduce((a, v) => a + priceOf(v) * SELLER.quantity, 0), units: items.length * SELLER.quantity };
+  }, [p.variations, p.price]);
   const requiredMissing = useMemo(
     () => aspects.filter((a) => a.required && !p.specifics[a.name] && !p.variationAxes.some((x) => a.name.toLowerCase().includes(x.toLowerCase()))),
     [aspects, p.specifics, p.variationAxes],
@@ -180,6 +193,21 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
 
       {p.variations.length > 0 && (
         <div className="overflow-x-auto"><span className="text-xs text-zinc-500">Variations ({p.variations.length}){listings.length > 1 || listings[0]?.variations.length ? ` · becomes ${listings.length} listing${listings.length === 1 ? "" : "s"}, one per ${p.variationAxes.filter((a) => !SIZE_LIKE.test(a)).join(" / ") || "product"}, with ${p.variationAxes.filter((a) => SIZE_LIKE.test(a)).join(" / ") || "options"} as variations` : ""}</span>
+          {p.variations.length > 1 && p.variationAxes.map((axis) => {
+            const counts = new Map<string, number>();
+            for (const v of p.variations) { const val = v.attributes[axis]; if (val) counts.set(val, (counts.get(val) ?? 0) + 1); }
+            if (counts.size < 2) return null;
+            return (
+              <div key={axis} className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-zinc-500 mr-1">Remove a whole {axis.toLowerCase()}:</span>
+                {[...counts].map(([val, n]) => (
+                  <button key={val} onClick={() => removeWhere(axis, val)} title={`Remove every variation with ${axis} = ${val}`}
+                    className="rounded-full border border-zinc-300 bg-white px-2 py-0.5 text-zinc-700 hover:border-red-300 hover:text-red-600">{val} <span className="text-zinc-400">({n})</span> ×</button>
+                ))}
+              </div>
+            );
+          })}
+          {undo && <p className="mt-2 text-xs text-zinc-600">Removed {undo.label}. <button className="underline text-blue-700" onClick={() => { set("variations", undo.vars); setUndo(null); }}>Undo</button></p>}
           <table className="w-full text-sm mt-1">
             <thead><tr className="text-left text-zinc-500"><th className="font-normal">ASIN</th>{p.variationAxes.map((a) => <th key={a} className="font-normal">{a}</th>)}<th className="font-normal">Images</th><th className="font-normal">Amazon $</th><th className="font-normal">List $</th><th /></tr></thead>
             <tbody>{p.variations.map((v, i) => (
@@ -208,6 +236,11 @@ export default function Editor({ id, initial, ebayConnected, onChanged }: { id: 
         </div>
       )}
 
+      {listValue.total > 0 && (
+        <p className={`text-xs text-right ${listValue.total > 100000 ? "text-amber-700" : "text-zinc-500"}`}>
+          This file lists {listValue.units.toLocaleString()} items worth about ${Math.round(listValue.total).toLocaleString()} (price × {SELLER.quantity} each). eBay counts that toward your monthly selling limit.
+        </p>
+      )}
       <div className="flex items-center gap-3 justify-end">
         <button onClick={() => downloadCsv("draft")} className="text-xs text-zinc-500 underline" title="No variations grouping: one plain draft per variation">Plain drafts instead</button>
         <button onClick={() => downloadCsv("schedule")} disabled={!p.ebayCategoryId} className="rounded-lg bg-blue-600 text-white px-4 py-2 text-sm disabled:opacity-40">Download Seller Hub file</button>
