@@ -20,7 +20,7 @@ const Body = z.object({
 export async function POST(req: Request) {
   const denied = await requireAuth(); if (denied) return denied;
   const parsed = Body.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) return Response.json({ error: "Invalid request" }, { status: 400 });
+  if (!parsed.success) return Response.json({ error: "Invalid request: " + parsed.error.issues.slice(0, 2).map((i) => `${i.path.join(".")} ${i.message}`).join("; ") }, { status: 400 });
   const b = parsed.data;
   try {
     const { picked, rootsOk, rootsFailed } = await pickLeaves(b.leaves, new Set(b.seen), Math.floor(b.minPrice), Math.ceil(b.maxPrice));
