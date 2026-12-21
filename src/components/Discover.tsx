@@ -4,13 +4,14 @@ import { evaluate, type Demand, type Match, type Money, type Opportunity } from 
 
 type Example = { title: string; price: number; url: string; seller: string; sold?: number };
 type Cluster = {
-  id: string; label: string; tokens: string[]; model: string[]; image: string; catName: string;
+  id: string; label: string; tokens: string[]; model: string[]; image: string; catName: string; path?: string;
   listings: number; sellers: number; prices: { min: number; p25: number; median: number; max: number };
   demand: Demand; amazonQuery: string; examples: Example[];
 };
 type Leaf = { id: string; name: string; path: string; total: number };
 type Scan = { leaves: Leaf[]; scanned: number; products: number; diag: { asked: number; answered: number; withSold: number; firstError: string | null; rootsFailed: string[]; searchErrors: number }; clusters: Cluster[] };
-type Result = { c: Cluster; match: Match | null; opp?: Opportunity; skip?: string };
+type Matched = { c: Cluster; match: Match };
+type Result = Matched & { opp?: Opportunity; skip?: string };
 
 const get = (k: string) => { try { return localStorage.getItem(k) ?? undefined; } catch { return undefined; } };
 const put = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
@@ -29,13 +30,19 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const [leaves, setLeaves] = useState<Leaf[]>([]); const [diag, setDiag] = useState<Scan["diag"] | null>(null); const [scanned, setScanned] = useState({ listings: 0, products: 0 });
   const [pool, setPool] = useState<Cluster[]>([]);            // eBay products with sold evidence, waiting for an Amazon price
   const [done, setDone] = useState<Set<string>>(new Set());   // pool ids already looked up on Amazon
-  const [results, setResults] = useState<Result[]>([]); const [open, setOpen] = useState<string>("");
+  const [results, setResults] = useState<Matched[]>([]); const [open, setOpen] = useState<string>("");
   const [dropped, setDropped] = useState<{ label: string; why: string }[]>([]);
+  const [dismissed, setDismissed] = useState<string[]>([]); const [saved, setSaved] = useState<string[]>([]); const [savedOnly, setSavedOnly] = useState(false);
+  const [credits, setCredits] = useState(0);
+  const monthKey = `discover:credits:${new Date().toISOString().slice(0, 7)}`;
+  const addCredits = (n: number) => { const v = num(get(monthKey), 0) + n; put(monthKey, String(v)); setCredits(v); };
 
   useEffect(() => {
     setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
     setExclude(get("discover:exclude") ?? "");
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
+    try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
+    setCredits(num(get(`discover:credits:${new Date().toISOString().slice(0, 7)}`), 0));
   }, []);
 
   // keep the list between visits
@@ -48,6 +55,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     if (!loaded.current) return;
     put("discover:state", JSON.stringify({ pool: pool.slice(0, 120), done: [...done].slice(-400), results: results.slice(0, 40), dropped: dropped.slice(-60) }));
   }, [pool, done, results, dropped]);
+
+  useEffect(() => { if (loaded.current) put("discover:prefs", JSON.stringify({ dismissed: dismissed.slice(-500), saved: saved.slice(-200) })); }, [dismissed, saved]);
 
   const money: Money = { ship: num(ship), fee: num(get("calc:fee"), 14.61), tax: num(get("calc:tax"), 10), extra: num(get("calc:extra"), 0), minProfit: num(minProfit, 15), maxCost: num(maxCost, 60) };
   const excluded = exclude.toLowerCase().split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -82,24 +91,25 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       if (a < 10) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
       lead.push(c);
     }
-    let rs: Result[] = [];
+    let matched: Matched[] = [];
     if (lead.length) {
-      setBusy(`Finding the Amazon price for ${lead.length} leads (about ${lead.length * 3} Bright Data credits)…`);
-      const src = await post("/api/discover/source", { clusters: lead.map((c) => ({ id: c.id, query: c.amazonQuery, tokens: c.tokens, model: c.model, gtin: c.demand.gtin })) });
-      const matchById = new Map<string, Match | null>((src.results as { id: string; match: Match | null }[]).map((r) => [r.id, r.match]));
-      rs = lead.map((c) => {
-        const m = matchById.get(c.id) ?? null;
-        const o = evaluate(c, c.demand, m ?? undefined, money);
-        return "skip" in o ? { c, match: m, skip: o.skip } : { c, match: m, opp: o };
-      });
-      lead.forEach((c) => doneNow.add(c.id));
+      setBusy(`Finding the Amazon product for ${lead.length} leads (about ${lead.length * 3} Bright Data credits)…`);
+      const src = await post("/api/discover/source", { clusters: lead.map((c) => ({ id: c.id, query: c.amazonQuery, label: c.label, path: c.path, tokens: c.tokens, model: c.model, gtin: c.demand.gtin })) });
+      const rs = src.results as { id: string; match: Match | null; why: string | null }[];
+      if (typeof src.credits === "number") addCredits(src.credits);
+      for (const c of lead) {
+        const r = rs.find((x) => x.id === c.id);
+        if (r?.match) matched.push({ c, match: r.match });
+        else drop.push({ label: c.label, why: r?.why ? `No usable Amazon match. Closest result rejected: ${r.why}` : "No matching product found on Amazon." });
+        doneNow.add(c.id);
+      }
     }
-    const good = rs.filter((r) => r.opp && r.opp.net >= money.minProfit);
-    const bad = rs.filter((r) => !good.includes(r)).map((r) => ({ label: r.c.label, why: r.skip ?? `Amazon costs ${usd(r.opp!.cost)} but eBay pays about ${usd(r.opp!.sell)}, so profit would be only ${usd(r.opp!.net)} (you want $${money.minProfit}).` }));
+    // results keep the raw match, and profit is worked out at display time, so changing your label cost or minimum profit updates the list instantly
+    const goodNow = matched.filter((x) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; }).length;
     setDone(new Set(doneNow));
-    setResults((prev) => [...prev, ...good].sort((a, b) => b.opp!.score - a.opp!.score));
-    setDropped((prev) => [...prev, ...drop, ...bad].slice(-80));
-    return good.length;
+    setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.c.id === p.c.id)), ...matched].slice(-60));
+    setDropped((prev) => [...prev, ...drop].slice(-80));
+    return goodNow;
   }
 
   async function discover() {
@@ -116,7 +126,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       const merged = [...pool, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
       setPool(merged);
       // keep looking up leads (up to 2 batches, about 60 credits) until there are at least 5 good results on the list
-      const doneNow = new Set(done); let found = results.length;
+      const doneNow = new Set(done); let found = good.length;
       for (let i = 0; i < 2 && found < 5; i++) {
         if (!merged.some((c) => !doneNow.has(c.id))) break;
         found += await sourceNext(merged, doneNow);
@@ -131,15 +141,37 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     try { await sourceNext(waiting, new Set(done)); } catch (e) { setError((e as Error).message); } finally { setBusy(""); }
   }
 
-  const shown = useMemo(() => results.filter((r) => {
+  const moneyKey = JSON.stringify(money);
+  const evaluated: Result[] = useMemo(() => {
+    const best = new Map<string, Result>();
+    for (const x of results) {
+      const o = evaluate(x.c, x.c.demand, x.match, money);
+      const r: Result = "skip" in o ? { ...x, skip: o.skip } : { ...x, opp: o };
+      const k = x.match.asin; const old = best.get(k);
+      if (!old || (r.opp?.score ?? -1) > (old.opp?.score ?? -1)) best.set(k, r);   // the same Amazon product found twice: keep the better one
+    }
+    return [...best.values()];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [results, moneyKey]);
+  const keyOf = (r: { match?: Match | null; c: Cluster }) => r.match?.asin ?? r.c.id;
+  const good = useMemo(() => evaluated.filter((r) => r.opp && r.opp.net >= money.minProfit).sort((a, b) => b.opp!.score - a.opp!.score),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [evaluated, moneyKey]);
+  const belowMin = useMemo(() => evaluated.filter((r) => !good.includes(r)).map((r) => ({ label: r.c.label, why: r.skip ?? `Amazon costs ${usd(r.opp!.cost)} but eBay pays about ${usd(r.opp!.sell)}, so profit would be only ${usd(r.opp!.net)} (you want $${money.minProfit}).` })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [evaluated, good, moneyKey]);
+  const shown = useMemo(() => good.filter((r) => {
     const o = r.opp!;
+    if (dismissed.includes(keyOf(r))) return false;
+    if (savedOnly && !saved.includes(keyOf(r))) return false;
     if (fProfit && o.net < num(fProfit)) return false;
     if (fRoi && o.roi * 100 < num(fRoi)) return false;
     if (fUnits && r.c.demand.perMonth < num(fUnits)) return false;
     if (fSellers && r.c.sellers > num(fSellers)) return false;
     if (fRisk !== "any" && o.risk !== fRisk) return false;
     return true;
-  }), [results, fProfit, fRoi, fUnits, fSellers, fRisk]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [good, fProfit, fRoi, fUnits, fSellers, fRisk, dismissed, saved, savedOnly]);
 
   const inp = "rounded border border-zinc-300 px-2 py-1.5 text-sm bg-white";
   const d = diag;
@@ -155,7 +187,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={discover} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : results.length || pool.length ? "Discover more (new categories)" : "Discover opportunities"}</button>
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check the next {Math.min(BATCH, waiting.length)} leads on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
-          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 to 60 Bright Data credits.`}</span>
+          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 to 60 Bright Data credits (Discover has used about ${credits} this month, of 5,000 free).`}</span>
         </div>
         {error && <p className="text-sm text-red-700">{error}</p>}
       </div>
@@ -170,12 +202,13 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         </div>
       )}
 
-      {results.length > 0 && (
-        <div className="rounded-lg border border-zinc-200 bg-white p-3 grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs text-zinc-600">
+      {good.length > 0 && (
+        <div className="rounded-lg border border-zinc-200 bg-white p-3 grid grid-cols-2 gap-3 sm:grid-cols-6 text-xs text-zinc-600">
           <label>Net profit at least $<input inputMode="decimal" value={fProfit} onChange={(e) => setFProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
           <label>ROI at least %<input inputMode="decimal" value={fRoi} onChange={(e) => setFRoi(e.target.value)} className={`${inp} w-full mt-1`} /></label>
           <label>Sales a month at least<input inputMode="decimal" value={fUnits} onChange={(e) => setFUnits(e.target.value)} className={`${inp} w-full mt-1`} /></label>
           <label>Sellers at most<input inputMode="numeric" value={fSellers} onChange={(e) => setFSellers(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label className="flex items-end gap-2 pb-1"><input type="checkbox" checked={savedOnly} onChange={(e) => setSavedOnly(e.target.checked)} />Saved only ({saved.length})</label>
           <label>Risk<select value={fRisk} onChange={(e) => setFRisk(e.target.value)} className={`${inp} w-full mt-1`}><option value="any">Any</option><option>Low</option><option>Medium</option><option>High</option></select></label>
         </div>
       )}
@@ -185,13 +218,17 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         return (
           <div key={key} className="rounded-lg border border-zinc-200 bg-white p-3 space-y-2">
             <div className="flex gap-3">
-              {(m?.image || c.image) && /* eslint-disable-next-line @next/next/no-img-element */ <img src={m?.image || c.image} alt="" className="h-20 w-20 rounded object-contain bg-zinc-50" />}
+              <div className="flex shrink-0 gap-2">
+                {c.image && <figure className="text-center text-[10px] text-zinc-400">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={c.image} alt="eBay listing" className="h-20 w-20 rounded object-contain bg-zinc-50" />eBay</figure>}
+                {m?.image && <figure className="text-center text-[10px] text-zinc-400">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={m.image} alt="Amazon item" className="h-20 w-20 rounded object-contain bg-zinc-50" />Amazon</figure>}
+              </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-start justify-between gap-2">
                   <p className="text-sm font-medium text-zinc-900 truncate" title={c.label}>{c.label}</p>
                   <span className={`shrink-0 rounded px-2 py-0.5 text-xs ${BADGE[op.verdict]}`}>{op.verdict} · {op.score}</span>
                 </div>
-                <p className="text-xs text-zinc-500 truncate">{m?.brand ? `${m.brand} · ` : ""}{c.model.length ? `Model ${c.model[0].toUpperCase()} · ` : ""}{c.catName}</p>
+                <p className="text-xs text-zinc-500 truncate">{c.model.length ? `Model ${c.model[0].toUpperCase()} · ` : ""}{(c.path || c.catName).slice(0, 90)}</p>
+                {m && <p className="text-xs text-zinc-600 truncate" title={m.title}>Amazon: {m.title}{m.bought ? ` · ${m.bought}` : ""}</p>}
                 <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs sm:grid-cols-4">
                   <span>Buy on Amazon <b>{usd(op.cost)}</b> <i className="text-zinc-400">(Amazon)</i></span>
                   <span>Sell for about <b>{usd(op.sell)}</b> <i className="text-zinc-400">(estimated)</i></span>
@@ -211,6 +248,9 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
               <a href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(c.amazonQuery)}&LH_Sold=1&LH_Complete=1&LH_ItemCondition=1000`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Sold on eBay</a>
               <a href={`https://www.ebay.com/sh/research?marketplace=EBAY-US&keywords=${encodeURIComponent(c.amazonQuery)}&dayRange=90&tabName=SOLD`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Product Research (90 days)</a>
               {m && <button onClick={() => onImport(m.url)} className="rounded bg-zinc-900 px-2.5 py-1 text-white">Import this</button>}
+              <button onClick={() => setSaved((p) => (p.includes(keyOf({ c, match: m, opp: o } as Result)) ? p.filter((x) => x !== keyOf({ c, match: m, opp: o } as Result)) : [...p, keyOf({ c, match: m, opp: o } as Result)]))} className="underline text-zinc-700">{saved.includes(keyOf({ c, match: m, opp: o } as Result)) ? "★ Saved" : "☆ Save"}</button>
+              <button onClick={() => setDismissed((p) => [...p, keyOf({ c, match: m, opp: o } as Result)])} className="underline text-zinc-500">Not interested</button>
+              {m?.brand && <button onClick={() => { const b = m.brand.toLowerCase(); if (!excluded.includes(b)) { const next = exclude ? `${exclude}, ${b}` : b; setExclude(next); put("discover:exclude", next); } setDismissed((p) => [...p, keyOf({ c, match: m, opp: o } as Result)]); }} className="underline text-zinc-500">Never show {m.brand}</button>}
             </div>
             {open === key && (
               <div className="rounded bg-zinc-50 p-3 text-xs space-y-2 text-zinc-700">
@@ -224,14 +264,14 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         );
       })}
 
-      {d && !busy && results.length === 0 && d.withSold > 0 && (
+      {d && !busy && good.length === 0 && d.withSold > 0 && (
         <p className="text-sm text-zinc-600">Nothing worth showing yet. {waiting.length ? `${waiting.length} more leads are waiting: use "Check the next leads", or discover more categories.` : "Press Discover more to scan new categories."}</p>
       )}
-      {results.length > 0 && shown.length === 0 && <p className="text-sm text-zinc-600">Your filters hide all {results.length} results.</p>}
+      {good.length > 0 && shown.length === 0 && <p className="text-sm text-zinc-600">Your filters hide all {good.length} results.</p>}
 
-      {dropped.length > 0 && (
-        <details className="text-xs text-zinc-500"><summary className="cursor-pointer">Looked at but dropped ({dropped.length})</summary>
-          <ul className="mt-2 space-y-1">{dropped.map((x, i) => <li key={i}>{x.label.slice(0, 70)}: {x.why}</li>)}</ul></details>
+      {dropped.length + belowMin.length > 0 && (
+        <details className="text-xs text-zinc-500"><summary className="cursor-pointer">Looked at but dropped ({dropped.length + belowMin.length})</summary>
+          <ul className="mt-2 space-y-1">{[...belowMin, ...dropped].map((x, i) => <li key={i}>{x.label.slice(0, 70)}: {x.why}</li>)}</ul></details>
       )}
     </div>
   );

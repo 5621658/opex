@@ -31,6 +31,7 @@ export async function POST(req: Request) {
       catch (e) { return { leaf, items: [], err: (e as Error).message }; }
     }));
     const all = perLeaf.flatMap(({ leaf, items }) => clusterListings(items).map((c) => ({ ...c, id: `${leaf.id}-${c.id}`, catName: c.catName || leaf.name })));
+    const leafPath = new Map(picked.map((p) => [p.id, p.path]));
     const picks = pickSamples(all, b.budget);
     const ids = [...new Set([...picks.values()].flat())];
     const infos = await soldInfoMany(ids, 10);
@@ -38,11 +39,15 @@ export async function POST(req: Request) {
     const firstError = infos.find((i) => !i.ok)?.error ?? null;
 
     const clusters = all.map((c) => {
+      const sampleInfo = (picks.get(c.id) ?? []).map((id) => map.get(id)!);
       const d = demandFor(picks.get(c.id) ?? [], map);
       const base = searchWords(c.label, d.brand ?? "", 7).toLowerCase();
-      const q = [searchWords(c.label, d.brand ?? "", 7), ...c.model.slice(0, 2).filter((m) => !base.includes(m))].join(" ").trim();
+      // the platform (Nintendo Switch, PS5...) lives in eBay's item data, not always in the title: carry it into the Amazon search
+      const plat = (sampleInfo.find((i) => i?.platform)?.platform ?? "");
+      const q = [searchWords(c.label, d.brand ?? "", 7), ...c.model.slice(0, 2).filter((m) => !base.includes(m)), plat && !base.includes(plat.toLowerCase()) ? plat : ""].join(" ").replace(/\s+/g, " ").trim();
       return {
         id: c.id, label: c.label, tokens: c.tokens.slice(0, 30), model: c.model.slice(0, 6), image: c.image, catName: c.catName,
+        path: `${leafPath.get(c.id.split("-")[0]) ?? ""} ${sampleInfo.find((i) => i?.platform)?.platform ?? ""}`.trim(),
         listings: c.items.length, sellers: c.sellers, prices: c.prices, demand: d, amazonQuery: q,
         examples: c.items.slice(0, 5).map((x) => ({ title: x.title, price: x.price + x.ship, url: x.url, seller: x.seller, sold: map.get(x.itemId)?.sold })),
       };

@@ -361,7 +361,7 @@ export async function searchListings(s: ListingSearch): Promise<{ total: number;
   return { total: Number(res.json.total ?? 0), items };
 }
 
-export type SoldInfo = { itemId: string; ok: boolean; sold?: number; available?: number; created?: string; gtin?: string; mpn?: string; brand?: string; error?: string };
+export type SoldInfo = { itemId: string; ok: boolean; sold?: number; available?: number; created?: string; gtin?: string; mpn?: string; brand?: string; path?: string; platform?: string; error?: string };
 
 /** eBay's own "X sold" number for one listing (lifetime of that listing, not per month) and when the listing was created. Missing fields stay missing. */
 export async function soldInfo(itemId: string): Promise<SoldInfo> {
@@ -376,14 +376,19 @@ export async function soldInfo(itemId: string): Promise<SoldInfo> {
       itemId, ok: true, sold: Number.isFinite(sold) ? sold : undefined, available: Number.isFinite(avail) ? avail : undefined,
       created: typeof j.itemCreationDate === "string" ? j.itemCreationDate : undefined,
       gtin: typeof j.gtin === "string" ? j.gtin : undefined, mpn: typeof j.mpn === "string" ? j.mpn : undefined, brand: typeof j.brand === "string" ? j.brand : undefined,
+      path: typeof j.categoryPath === "string" ? j.categoryPath.replace(/\|/g, " > ") : undefined,
+      platform: (Array.isArray(j.localizedAspects) ? j.localizedAspects : []).filter((a: any) => /^(platform|format)$/i.test(String(a?.name))).map((a: any) => String(a.value)).join(" ").slice(0, 80) || undefined,
     };
   } catch (e) { return { itemId, ok: false, error: (e as Error).message.slice(0, 120) }; }
 }
 
-export async function soldInfoMany(ids: string[], concurrency = 6): Promise<SoldInfo[]> {
-  const out: SoldInfo[] = new Array(ids.length); let next = 0;
+export async function soldInfoMany(ids: string[], concurrency = 6, deadlineMs = 150_000): Promise<SoldInfo[]> {
+  const out: SoldInfo[] = new Array(ids.length); let next = 0; const stop = Date.now() + deadlineMs;
   await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
-    while (next < ids.length) { const i = next++; out[i] = await soldInfo(ids[i]); }
+    while (next < ids.length) {
+      const i = next++;
+      out[i] = Date.now() > stop ? { itemId: ids[i], ok: false, error: "skipped: out of time" } : await soldInfo(ids[i]);
+    }
   }));
   return out;
 }

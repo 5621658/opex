@@ -12,7 +12,7 @@ export function tokens(title: string): string[] {
 }
 
 export type Cluster = {
-  id: string; label: string; tokens: string[]; model: string[];
+  id: string; label: string; tokens: string[]; model: string[]; path?: string;
   items: Listing[]; sellers: number;
   prices: { min: number; p25: number; median: number; max: number };   // landed prices (item + shipping)
   image: string; catName: string;
@@ -100,14 +100,38 @@ export function netProfit(sell: number, cost: number, m: Money) {
 }
 
 // ---------- Amazon match ----------
-export type AmzCand = { asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string };
+export type AmzCand = { asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string; available?: boolean; bought?: string; cats?: string };
 export type Match = AmzCand & { how: "upc" | "model" | "title"; overlap: number };
 
+// ---------- is the Amazon page even the right kind of thing? ----------
+// A shared word or two in a title proves nothing (an Amazon paperback novel was once "matched" to a Nintendo game). These checks reject outright.
+const NOT_GOODS = /\b(books?|kindle( store| ebooks?)?|audible|audiobooks?|movies? ?(&|and) ?tv|cds? ?(&|and) ?vinyl|digital music|magazines?|gift cards?|prime video|apps? ?(&|and) ?games)\b/i;
+const MEDIA_TITLE = /\b(paperback|hardcover|kindle edition|audiobook|audio cd|mass market|dvd|blu-?ray|vhs|poster|art print|decal|sticker|wall art|coloring book|strategy guide|novel)\b/i;
+const GAME_CATS = /video games|electronics|toys|computers|cell phones|software/i;
+export function rejectReason(c: { label: string; path?: string }, a: { title: string; cats?: string }): string | undefined {
+  const ebay = `${c.label} ${c.path ?? ""}`;
+  const cats = a.cats ?? "";
+  if (cats && NOT_GOODS.test(cats) && !NOT_GOODS.test(ebay)) return `Amazon files it under "${(cats.match(NOT_GOODS) ?? [""])[0]}", not a physical product like eBay's.`;
+  const mt = `${a.title} ${cats}`.match(MEDIA_TITLE);
+  if (mt && !MEDIA_TITLE.test(ebay)) return `Amazon's item is a "${mt[0]}", which eBay's listing isn't.`;
+  if (/video games/i.test(c.path ?? "") && cats && !GAME_CATS.test(cats)) return `eBay's listing is a video game, but Amazon files this under "${cats.split(">")[0].trim().slice(0, 40)}".`;
+  return undefined;
+}
+
+/** Number of units in a title ("6 pack", "lot of 4", "set of 2", "x3"). 1 when it doesn't say. */
+export function packOf(t: string): number {
+  const m = t.toLowerCase().match(/(?:lot|set|pack|bundle|case) of (\d{1,3})\b|\b(\d{1,3}) ?-? ?(?:pack|pcs|pc|pieces?|count|ct|pairs?)\b|\b(\d{1,2}) ?x\b|\bx ?(\d{1,2})\b/);
+  const n = m ? Number(m[1] ?? m[2] ?? m[3] ?? m[4]) : 1;
+  return Number.isFinite(n) && n >= 1 && n <= 500 ? n : 1;
+}
+
 const digits = (s: string) => s.replace(/\D/g, "").replace(/^0+/, "");
-export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string }, cands: AmzCand[]): Match | undefined {
+export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string; label?: string; path?: string }, cands: AmzCand[], why?: string[]): Match | undefined {
   let best: Match | undefined; let bestScore = 0;
   for (const a of cands) {
     if (!a.title) continue;
+    const bad = rejectReason({ label: c.label ?? "", path: c.path }, a);
+    if (bad) { why?.push(`"${a.title.slice(0, 50)}": ${bad}`); continue; }
     const at = new Set(tokens(a.title + " " + (a.model ?? "")));
     const hit = c.tokens.filter((t) => at.has(t)).length;
     const overlap = c.tokens.length ? hit / c.tokens.length : 0;
@@ -120,6 +144,24 @@ export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string 
     if (sc > bestScore) { bestScore = sc; best = { ...a, how, overlap }; }
   }
   return best;
+}
+
+// ---------- does the Amazon page really sell the same thing? ----------
+const PLATFORMS: [string, RegExp][] = [["PS5", /\bps5\b|playstation ?5/i], ["PS4", /\bps4\b|playstation ?4/i], ["Xbox Series", /xbox series|series x/i], ["Xbox One", /xbox one/i], ["Switch 2", /switch ?2/i], ["Switch", /\bswitch\b(?! ?2)/i], ["PC", /\bpc\b|steam/i]];
+const EDITIONS = ["deluxe", "collector", "collectors", "limited", "premium", "ultimate", "gold", "steelbook", "bundle", "pro", "plus", "max", "mini", "xl", "refurbished", "renewed"];
+const platformsOf = (t: string) => PLATFORMS.filter(([, re]) => re.test(t)).map(([n]) => n);
+export function conflicts(ebayTitle: string, amazonTitle: string): string[] {
+  const out: string[] = [];
+  const pk = [packOf(ebayTitle), packOf(amazonTitle)];
+  if (pk[0] !== pk[1]) out.push(`Pack size differs: eBay sells ${pk[0]}, the Amazon page is ${pk[1]}.`);
+  const pe = platformsOf(ebayTitle), pa = platformsOf(amazonTitle);
+  if (pe.length && !pe.some((p) => pa.includes(p))) out.push(`eBay's listing is for ${pe.join("/")} but the Amazon title doesn't say ${pe.join("/")}${pa.length ? ` (it says ${pa.join("/")})` : ""}.`);
+  const et = new Set(tokens(ebayTitle)), at = new Set(tokens(amazonTitle));
+  const missing = EDITIONS.filter((w) => et.has(w) && !at.has(w));
+  const extra = EDITIONS.filter((w) => at.has(w) && !et.has(w));
+  if (missing.length) out.push(`eBay's title says "${missing.join(", ")}" but the Amazon title doesn't.`);
+  if (extra.length) out.push(`Amazon's title says "${extra.join(", ")}" but eBay's doesn't.`);
+  return out;
 }
 
 // ---------- the score ----------
@@ -140,8 +182,9 @@ const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
  * strength of the sold evidence 15, ROI 10, how sure the Amazon match is 10, profit per sale 5. Then the whole score is scaled down
  * if you would sell fewer than 2 a month, and risks subtract.
  */
-export function evaluate(c: Pick<Cluster, "prices" | "sellers">, d: Demand, m: Match | undefined, money: Money): Opportunity | { skip: string } {
+export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: string; path?: string }, d: Demand, m: Match | undefined, money: Money): Opportunity | { skip: string } {
   if (!m || m.price === undefined) return { skip: m ? "Amazon shows no price for the matching product." : "No matching product found on Amazon." };
+  if (m.available === false) return { skip: "Amazon shows it as unavailable or out of stock, so that price isn't one you can actually pay." };
   if (m.price > money.maxCost) return { skip: `Costs $${m.price.toFixed(2)} on Amazon, over your $${money.maxCost} limit.` };
   const sell = Math.max(c.prices.p25, 0);
   const { fee, net, margin, roi } = netProfit(sell, m.price, money);
@@ -155,7 +198,7 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers">, d: Demand, m: M
   const sCompete = clamp(1 - (c.sellers - 1) / 24);            // 1 seller = 1, 25+ sellers = 0
   const ev = clamp(d.withSold / 3) * 0.5 + clamp(d.soldTotal / 20) * 0.5;
   const sRoi = clamp(roi / 0.6);
-  const sMatch = m.how === "upc" ? 1 : m.how === "model" ? 0.8 : 0.5;
+  const sMatch = m.how === "upc" ? 1 : m.how === "model" ? 0.8 : 0.3;
   const sPer = clamp(net / (money.minProfit * 1.5));
   let score = 100 * (0.45 * sMonthly + 0.15 * sCompete + 0.15 * ev + 0.1 * sRoi + 0.1 * sMatch + 0.05 * sPer);
   // a product that rarely sells can't be rescued by a big margin: scale everything by how often it realistically sells for you
@@ -169,11 +212,17 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers">, d: Demand, m: M
   if (d.withSold === 0) { score = Math.min(score, 25); flags.push({ level: "warn", text: "No sold evidence from eBay. Check Product Research before buying." }); }
   else if (d.withSold === 1) flags.push({ level: "info", text: "Sold evidence comes from a single listing." });
   if (c.sellers >= 25) { score -= 10; flags.push({ level: "warn", text: "Crowded: 25 or more sellers." }); }
-  if (m.how === "title") flags.push({ level: "warn", text: "Amazon match is by title only. Confirm it's the exact same product and model." });
+  if (m.how === "title") { score = Math.min(score, 64); flags.push({ level: "warn", text: "Amazon match is by title only. Open the Amazon page and confirm it's the exact same product and model before buying." }); }
+  // an Amazon price far below eBay's is far more often a different product (a case, a code card, another platform) than a bargain
+  const ratio = m.price / Math.max(sell, 1);
+  if (m.how !== "upc" && ratio < 0.3) { score = Math.min(score, 40); flags.push({ level: "warn", text: `Amazon's price is only ${Math.round(ratio * 100)}% of what eBay buyers pay. That's usually a different product, not a bargain. Compare the two pages.` }); }
+  const clash = c.label ? conflicts(`${c.label} ${c.path ?? ""}`, m.title) : [];
+  if (clash.length && m.how !== "upc") { score = Math.min(score, 45); for (const x of clash) flags.push({ level: "warn", text: x }); }
+  if (m.available === undefined) flags.push({ level: "info", text: "Couldn't confirm Amazon has it in stock." });
   if (m.how === "model") flags.push({ level: "info", text: "Amazon match is by model number, not UPC." });
   if (/\b(renewed|refurbished|used|open box)\b/i.test(m.title)) { score -= 20; flags.push({ level: "warn", text: "Amazon item looks renewed or used. eBay listing is for new." }); }
   if (c.prices.max > c.prices.min * 3) flags.push({ level: "info", text: "Prices on eBay vary a lot, so the matching may be loose." });
-  if (d.oldestMonths > 0 && d.oldestMonths < 2) flags.push({ level: "info", text: "Checked listings are under 2 months old, so the monthly figure is rough." });
+  if (d.oldestMonths > 0 && d.oldestMonths < 2) { score *= 0.85; flags.push({ level: "warn", text: "The listings checked are under 2 months old. New releases and hyped items sell fast, then fade, and are often sold out at Amazon. Check the 90-day sold numbers." }); }
   if (m.brand && !/^(generic|unbranded)$/i.test(m.brand)) flags.push({ level: "info", text: `Brand: ${m.brand}. Some brands block resellers or file takedowns on eBay.` });
 
   score = Math.round(clamp(score / 100) * 100);
