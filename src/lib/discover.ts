@@ -1,0 +1,183 @@
+// Pure logic for the Discover tab. No network calls here, so it can be tested on its own.
+// Everything that comes from eBay or Amazon is labelled by where it came from; guesses are labelled "estimated".
+import type { Listing, SoldInfo } from "./ebay";
+
+const STOP = new Set(["the", "and", "for", "with", "of", "in", "to", "a", "an", "by", "from", "new", "pack", "set", "pcs", "pc", "piece", "pieces", "free", "shipping", "fast", "sealed", "genuine", "original", "brand", "lot", "qty", "us", "usa", "inch", "in.", "oem"]);
+const COLORS = new Set(["black", "white", "red", "blue", "green", "pink", "gray", "grey", "silver", "gold", "purple", "yellow", "orange", "brown", "beige", "navy"]);
+// a model number has letters and at least two digits (MK808, NT301). Specs like obd2, 1080p, 32oz, 10000mah, usb-c are not model numbers.
+const isModel = (t: string) => /^(?=.*[a-z])(?=(?:.*\d){2})[a-z0-9-]{4,}$/.test(t) && !/^\d+[a-z]{1,5}$/.test(t) && !/^(usb|hdmi|ps|xbox|gen|wifi|bt|ip)\d*[a-z]?$/.test(t);
+
+export function tokens(title: string): string[] {
+  return [...new Set(title.toLowerCase().replace(/[^a-z0-9\s-]/g, " ").split(/\s+/).map((t) => t.replace(/^-+|-+$/g, "")).filter((t) => (t.length >= 3 || /\d/.test(t)) && !STOP.has(t) && !COLORS.has(t)))];
+}
+
+export type Cluster = {
+  id: string; label: string; tokens: string[]; model: string[];
+  items: Listing[]; sellers: number;
+  prices: { min: number; p25: number; median: number; max: number };   // landed prices (item + shipping)
+  image: string; catName: string;
+};
+
+const quantile = (sorted: number[], q: number) => { if (!sorted.length) return 0; const i = (sorted.length - 1) * q; const lo = Math.floor(i), hi = Math.ceil(i); return sorted[lo] + (sorted[hi] - sorted[lo]) * (i - lo); };
+
+/** Group listings that are the same product: they share a model number, or most of their title words. Best-match order is kept. */
+export function clusterListings(items: Listing[]): Cluster[] {
+  type Tmp = { rep: Set<string>; model: Set<string>; items: Listing[] };
+  const groups: Tmp[] = [];
+  for (const it of items) {
+    const t = tokens(it.title); if (t.length < 2) continue;
+    const set = new Set(t); const models = t.filter(isModel);
+    let hit: Tmp | undefined;
+    for (const g of groups) {
+      const inter = t.filter((x) => g.rep.has(x)).length;
+      const jac = inter / (new Set([...t, ...g.rep]).size || 1);
+      if (models.some((m) => g.model.has(m)) && jac >= 0.2) { hit = g; break; }
+      const conflict = models.length > 0 && g.model.size > 0 && !models.some((m) => g.model.has(m));   // two different model numbers are two products
+      if (!conflict && jac >= 0.55) { hit = g; break; }
+    }
+    if (hit) { hit.items.push(it); models.forEach((m) => hit!.model.add(m)); }
+    else groups.push({ rep: set, model: new Set(models), items: [it] });
+  }
+  return groups.map((g, i) => {
+    const landed = g.items.map((x) => x.price + x.ship).sort((a, b) => a - b);
+    const first = g.items[0];
+    return {
+      id: `c${i}`, label: first.title, tokens: [...g.rep], model: [...g.model], items: g.items,
+      sellers: new Set(g.items.map((x) => x.seller || x.itemId)).size,
+      prices: { min: landed[0], p25: quantile(landed, 0.25), median: quantile(landed, 0.5), max: landed[landed.length - 1] },
+      image: g.items.find((x) => x.image)?.image ?? "", catName: first.catName,
+    };
+  });
+}
+
+/** Which listings to ask eBay for sold counts: bigger clusters first (a product listed by several sellers is a better lead), two per cluster, different sellers, no variation listings. */
+export function pickSamples(clusters: Cluster[], budget: number): Map<string, string[]> {
+  const out = new Map<string, string[]>(); let used = 0;
+  const order = [...clusters].sort((a, b) => b.items.length - a.items.length);
+  for (const c of order) {
+    if (used >= budget) break;
+    const seen = new Set<string>(); const ids: string[] = [];
+    for (const it of c.items) {
+      if (it.variation || seen.has(it.seller)) continue;
+      seen.add(it.seller); ids.push(it.itemId);
+      if (ids.length >= (c.items.length > 1 ? 2 : 1) || used + ids.length >= budget) break;
+    }
+    if (ids.length) { out.set(c.id, ids); used += ids.length; }
+  }
+  return out;
+}
+
+export type Demand = {
+  checked: number;          // listings we asked eBay about
+  withSold: number;         // of those, how many came back with a sold count
+  soldTotal: number;        // units sold across those listings (their whole lifetime)
+  perMonth: number;         // units per month across the checked listings (a floor: listings we didn't check add more)
+  oldestMonths: number;
+  gtin?: string; brand?: string;
+};
+
+const MONTH = 30.44 * 86400_000;
+export function demandFor(ids: string[], infos: Map<string, SoldInfo>, now = Date.now()): Demand {
+  let withSold = 0, soldTotal = 0, perMonth = 0, oldest = 0; let gtin: string | undefined, brand: string | undefined;
+  for (const id of ids) {
+    const i = infos.get(id); if (!i?.ok) continue;
+    gtin ||= i.gtin; brand ||= i.brand;
+    if (i.sold === undefined) continue;
+    withSold++; soldTotal += i.sold;
+    const age = i.created ? Math.max(1, (now - Date.parse(i.created)) / MONTH) : undefined;   // a listing younger than a month counts as one month so a lucky week isn't inflated
+    if (age) { perMonth += i.sold / age; oldest = Math.max(oldest, age); }
+  }
+  return { checked: ids.length, withSold, soldTotal, perMonth, oldestMonths: oldest, gtin, brand };
+}
+
+// ---------- money ----------
+export type Money = { ship: number; fee: number; tax: number; extra: number; minProfit: number; maxCost: number };
+export function netProfit(sell: number, cost: number, m: Money) {
+  const fee = sell * (m.fee / 100) * (1 + m.tax / 100);
+  const costAll = cost * (1 + m.extra / 100);
+  const net = sell - fee - costAll - m.ship;
+  return { fee, net, margin: sell > 0 ? net / sell : 0, roi: costAll > 0 ? net / costAll : 0 };
+}
+
+// ---------- Amazon match ----------
+export type AmzCand = { asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string };
+export type Match = AmzCand & { how: "upc" | "model" | "title"; overlap: number };
+
+const digits = (s: string) => s.replace(/\D/g, "").replace(/^0+/, "");
+export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string }, cands: AmzCand[]): Match | undefined {
+  let best: Match | undefined; let bestScore = 0;
+  for (const a of cands) {
+    if (!a.title) continue;
+    const at = new Set(tokens(a.title + " " + (a.model ?? "")));
+    const hit = c.tokens.filter((t) => at.has(t)).length;
+    const overlap = c.tokens.length ? hit / c.tokens.length : 0;
+    const upc = !!c.gtin && !!a.gtin && digits(c.gtin) === digits(a.gtin.split(" ")[0]);
+    const model = c.model.length > 0 && c.model.some((m) => at.has(m));
+    const how: Match["how"] = upc ? "upc" : model ? "model" : "title";
+    if (how === "title" && (overlap < 0.5 || c.model.length > 0)) continue;   // a listing with a model number must match on that number
+    if (how === "model" && overlap < 0.25) continue;
+    const sc = (upc ? 10 : 0) + (model ? 5 : 0) + overlap;
+    if (sc > bestScore) { bestScore = sc; best = { ...a, how, overlap }; }
+  }
+  return best;
+}
+
+// ---------- the score ----------
+export type Flag = { level: "warn" | "info"; text: string };
+export type Opportunity = {
+  sell: number; cost: number; net: number; fee: number; margin: number; roi: number;
+  yourUnits: number;        // units a month you could expect with an equal share of the market (estimated)
+  monthlyProfit: number; daysPerSale?: number;
+  score: number; verdict: "Strong" | "Maybe" | "Weak" | "Skip";
+  risk: "Low" | "Medium" | "High";
+  reasons: string[]; flags: Flag[];
+};
+const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+
+/**
+ * Score from 0 to 100. The idea: what matters is profit per MONTH that you can realistically get, not profit per sale.
+ * $20 that sells ten times a month beats $100 that sells once a quarter. Weights: monthly profit 45, competition 15,
+ * strength of the sold evidence 15, ROI 10, how sure the Amazon match is 10, profit per sale 5. Then the whole score is scaled down
+ * if you would sell fewer than 2 a month, and risks subtract.
+ */
+export function evaluate(c: Pick<Cluster, "prices" | "sellers">, d: Demand, m: Match | undefined, money: Money): Opportunity | { skip: string } {
+  if (!m || m.price === undefined) return { skip: m ? "Amazon shows no price for the matching product." : "No matching product found on Amazon." };
+  if (m.price > money.maxCost) return { skip: `Costs $${m.price.toFixed(2)} on Amazon, over your $${money.maxCost} limit.` };
+  const sell = Math.max(c.prices.p25, 0);
+  const { fee, net, margin, roi } = netProfit(sell, m.price, money);
+  const reasons: string[] = []; const flags: Flag[] = [];
+
+  const yourUnits = d.perMonth / (c.sellers + 1);
+  const monthlyProfit = Math.max(0, net) * yourUnits;
+  const daysPerSale = yourUnits > 0 ? 30 / yourUnits : undefined;
+
+  const sMonthly = clamp(monthlyProfit / 60);                 // $60 a month from one product is full marks
+  const sCompete = clamp(1 - (c.sellers - 1) / 24);            // 1 seller = 1, 25+ sellers = 0
+  const ev = clamp(d.withSold / 3) * 0.5 + clamp(d.soldTotal / 20) * 0.5;
+  const sRoi = clamp(roi / 0.6);
+  const sMatch = m.how === "upc" ? 1 : m.how === "model" ? 0.8 : 0.5;
+  const sPer = clamp(net / (money.minProfit * 1.5));
+  let score = 100 * (0.45 * sMonthly + 0.15 * sCompete + 0.15 * ev + 0.1 * sRoi + 0.1 * sMatch + 0.05 * sPer);
+  // a product that rarely sells can't be rescued by a big margin: scale everything by how often it realistically sells for you
+  score *= 0.1 + 0.9 * clamp(yourUnits / 2);
+
+  reasons.push(`Expected profit about $${monthlyProfit.toFixed(0)} a month ($${net.toFixed(2)} per sale × ${yourUnits.toFixed(1)} sales a month for your share).`);
+  reasons.push(d.withSold ? `eBay shows ${d.soldTotal} sold across ${d.withSold} listing${d.withSold === 1 ? "" : "s"} checked, about ${d.perMonth.toFixed(1)} a month.` : "eBay gave no sold counts for this product.");
+  reasons.push(`${c.sellers} seller${c.sellers === 1 ? "" : "s"} in the search results.`);
+
+  if (net < money.minProfit) { score = Math.min(score, 30); flags.push({ level: "warn", text: `Net profit $${net.toFixed(2)} is under your $${money.minProfit} minimum.` }); }
+  if (d.withSold === 0) { score = Math.min(score, 25); flags.push({ level: "warn", text: "No sold evidence from eBay. Check Product Research before buying." }); }
+  else if (d.withSold === 1) flags.push({ level: "info", text: "Sold evidence comes from a single listing." });
+  if (c.sellers >= 25) { score -= 10; flags.push({ level: "warn", text: "Crowded: 25 or more sellers." }); }
+  if (m.how === "title") flags.push({ level: "warn", text: "Amazon match is by title only. Confirm it's the exact same product and model." });
+  if (m.how === "model") flags.push({ level: "info", text: "Amazon match is by model number, not UPC." });
+  if (/\b(renewed|refurbished|used|open box)\b/i.test(m.title)) { score -= 20; flags.push({ level: "warn", text: "Amazon item looks renewed or used. eBay listing is for new." }); }
+  if (c.prices.max > c.prices.min * 3) flags.push({ level: "info", text: "Prices on eBay vary a lot, so the matching may be loose." });
+  if (d.oldestMonths > 0 && d.oldestMonths < 2) flags.push({ level: "info", text: "Checked listings are under 2 months old, so the monthly figure is rough." });
+  if (m.brand && !/^(generic|unbranded)$/i.test(m.brand)) flags.push({ level: "info", text: `Brand: ${m.brand}. Some brands block resellers or file takedowns on eBay.` });
+
+  score = Math.round(clamp(score / 100) * 100);
+  const risk: Opportunity["risk"] = flags.filter((f) => f.level === "warn").length >= 2 ? "High" : flags.some((f) => f.level === "warn") ? "Medium" : "Low";
+  const verdict: Opportunity["verdict"] = net < money.minProfit || d.withSold === 0 ? "Weak" : score >= 65 ? "Strong" : score >= 45 ? "Maybe" : "Weak";
+  return { sell, cost: m.price, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, reasons, flags };
+}

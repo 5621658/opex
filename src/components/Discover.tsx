@@ -1,0 +1,216 @@
+"use client";
+import { useEffect, useMemo, useState } from "react";
+import { evaluate, type Demand, type Match, type Money, type Opportunity } from "@/lib/discover";
+
+type Example = { title: string; price: number; url: string; seller: string; sold?: number };
+type Cluster = {
+  id: string; label: string; tokens: string[]; model: string[]; image: string; catName: string;
+  listings: number; sellers: number; prices: { min: number; p25: number; median: number; max: number };
+  demand: Demand; amazonQuery: string; examples: Example[];
+};
+type Leaf = { id: string; name: string; path: string; total: number };
+type Scan = { leaves: Leaf[]; scanned: number; products: number; diag: { asked: number; answered: number; withSold: number; firstError: string | null; rootsFailed: string[]; searchErrors: number }; clusters: Cluster[] };
+type Result = { c: Cluster; match: Match | null; opp?: Opportunity; skip?: string };
+
+const get = (k: string) => { try { return localStorage.getItem(k) ?? undefined; } catch { return undefined; } };
+const put = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+const num = (s: string | undefined, d = 0) => { const v = parseFloat(s ?? ""); return Number.isFinite(v) ? v : d; };
+const usd = (v: number) => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
+const BATCH = 10;   // eBay leads that get an Amazon lookup at a time (about 3 Bright Data credits each)
+
+const BADGE = { Strong: "bg-emerald-100 text-emerald-800", Maybe: "bg-amber-100 text-amber-800", Weak: "bg-zinc-100 text-zinc-600", Skip: "bg-red-100 text-red-800" } as const;
+
+export default function Discover({ onImport }: { onImport: (url: string) => void }) {
+  const [ship, setShip] = useState(""); const [minProfit, setMinProfit] = useState("15"); const [maxCost, setMaxCost] = useState("60");
+  const [lo, setLo] = useState("25"); const [hi, setHi] = useState("200"); const [exclude, setExclude] = useState("");
+  const [fProfit, setFProfit] = useState(""); const [fRoi, setFRoi] = useState(""); const [fUnits, setFUnits] = useState(""); const [fSellers, setFSellers] = useState(""); const [fRisk, setFRisk] = useState("any");
+  const [busy, setBusy] = useState(""); const [error, setError] = useState("");
+  const [seen, setSeen] = useState<string[]>([]);
+  const [leaves, setLeaves] = useState<Leaf[]>([]); const [diag, setDiag] = useState<Scan["diag"] | null>(null); const [scanned, setScanned] = useState({ listings: 0, products: 0 });
+  const [pool, setPool] = useState<Cluster[]>([]);            // eBay products with sold evidence, waiting for an Amazon price
+  const [done, setDone] = useState<Set<string>>(new Set());   // pool ids already looked up on Amazon
+  const [results, setResults] = useState<Result[]>([]); const [open, setOpen] = useState<string>("");
+  const [dropped, setDropped] = useState<{ label: string; why: string }[]>([]);
+
+  useEffect(() => {
+    setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
+    setExclude(get("discover:exclude") ?? ""); setLo(get("discover:lo") ?? "25"); setHi(get("discover:hi") ?? "200");
+    try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
+  }, []);
+
+  const money: Money = { ship: num(ship), fee: num(get("calc:fee"), 14.61), tax: num(get("calc:tax"), 10), extra: num(get("calc:extra"), 0), minProfit: num(minProfit, 15), maxCost: num(maxCost, 60) };
+  const excluded = exclude.toLowerCase().split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+  const isExcluded = (title: string) => excluded.some((x) => title.toLowerCase().includes(x));
+  // the most you could pay on Amazon and still make your minimum profit at the price eBay buyers are paying
+  const afford = (c: Cluster) => { const k = (money.fee / 100) * (1 + money.tax / 100); return (c.prices.p25 * (1 - k) - money.ship - money.minProfit) / (1 + money.extra / 100); };
+  const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
+
+  async function post(url: string, body: unknown) {
+    const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+    return j;
+  }
+
+  /** Look up the next batch of eBay leads on Amazon, work out the profit, and add the good ones to the list. */
+  async function sourceNext(candidates: Cluster[], doneNow: Set<string>) {
+    const drop: { label: string; why: string }[] = [];
+    const lead: Cluster[] = [];
+    for (const c of candidates) {
+      if (doneNow.has(c.id)) continue;
+      if (lead.length >= BATCH) break;
+      if (isExcluded(c.label)) { drop.push({ label: c.label, why: "On your exclude list." }); doneNow.add(c.id); continue; }
+      const a = afford(c);
+      if (a < 5) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
+      lead.push(c);
+    }
+    let rs: Result[] = [];
+    if (lead.length) {
+      setBusy(`Finding the Amazon price for ${lead.length} leads (about ${lead.length * 3} Bright Data credits)…`);
+      const src = await post("/api/discover/source", { clusters: lead.map((c) => ({ id: c.id, query: c.amazonQuery, tokens: c.tokens, model: c.model, gtin: c.demand.gtin })) });
+      const matchById = new Map<string, Match | null>((src.results as { id: string; match: Match | null }[]).map((r) => [r.id, r.match]));
+      rs = lead.map((c) => {
+        const m = matchById.get(c.id) ?? null;
+        const o = evaluate(c, c.demand, m ?? undefined, money);
+        return "skip" in o ? { c, match: m, skip: o.skip } : { c, match: m, opp: o };
+      });
+      lead.forEach((c) => doneNow.add(c.id));
+    }
+    const good = rs.filter((r) => r.opp && r.opp.net >= money.minProfit);
+    const bad = rs.filter((r) => !good.includes(r)).map((r) => ({ label: r.c.label, why: r.skip ?? `Net profit would be only $${r.opp!.net.toFixed(2)} (you want $${money.minProfit}).` }));
+    setDone(new Set(doneNow));
+    setResults((prev) => [...prev, ...good].sort((a, b) => b.opp!.score - a.opp!.score));
+    setDropped((prev) => [...prev, ...drop, ...bad]);
+  }
+
+  async function discover() {
+    if (busy) return;
+    if (money.ship <= 0) { setError("Enter your shipping label cost first (it's needed to work out profit)."); return; }
+    setError(""); setOpen("");
+    put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost); put("discover:lo", lo); put("discover:hi", hi);
+    try {
+      setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. This takes a minute or two…");
+      const s: Scan = await post("/api/discover/scan", { leaves: 10, seen, minPrice: num(lo, 25), maxPrice: num(hi, 200) });
+      const nextSeen = [...new Set([...seen, ...s.leaves.map((l) => l.id)])].slice(-1500);
+      setSeen(nextSeen); put("discover:seen", JSON.stringify(nextSeen));
+      setLeaves(s.leaves); setDiag(s.diag); setScanned((p) => ({ listings: p.listings + s.scanned, products: p.products + s.products }));
+      const merged = [...pool, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
+      setPool(merged);
+      await sourceNext(merged, new Set(done));
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(""); }
+  }
+
+  async function checkMore() {
+    if (busy || !waiting.length) return;
+    setError("");
+    try { await sourceNext(waiting, new Set(done)); } catch (e) { setError((e as Error).message); } finally { setBusy(""); }
+  }
+
+  const shown = useMemo(() => results.filter((r) => {
+    const o = r.opp!;
+    if (fProfit && o.net < num(fProfit)) return false;
+    if (fRoi && o.roi * 100 < num(fRoi)) return false;
+    if (fUnits && r.c.demand.perMonth < num(fUnits)) return false;
+    if (fSellers && r.c.sellers > num(fSellers)) return false;
+    if (fRisk !== "any" && o.risk !== fRisk) return false;
+    return true;
+  }), [results, fProfit, fRoi, fUnits, fSellers, fRisk]);
+
+  const inp = "rounded border border-zinc-300 px-2 py-1.5 text-sm bg-white";
+  const d = diag;
+  return (
+    <div className="space-y-4">
+      <div className="rounded-lg border border-zinc-200 bg-white p-3 space-y-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs text-zinc-600">
+          <label>Shipping label $<input inputMode="decimal" value={ship} onChange={(e) => { setShip(e.target.value); put("calc:lastShip", e.target.value); }} className={`${inp} w-full mt-1`} placeholder="7.53" /></label>
+          <label>Min profit $<input inputMode="decimal" value={minProfit} onChange={(e) => setMinProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Max cost on Amazon $<input inputMode="decimal" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Never show (brands or words)<input value={exclude} onChange={(e) => setExclude(e.target.value)} className={`${inp} w-full mt-1`} placeholder="apple, nike" /></label>
+          <label>eBay price from $<input inputMode="decimal" value={lo} onChange={(e) => setLo(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>to $<input inputMode="decimal" value={hi} onChange={(e) => setHi(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <button onClick={discover} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : results.length || pool.length ? "Discover more (new categories)" : "Discover opportunities"}</button>
+          {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check the next {Math.min(BATCH, waiting.length)} leads on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
+          <span className="text-xs text-zinc-500">{busy || "You don't enter anything. Opex picks categories, finds what sells on eBay, then finds where to buy it. A run uses about 30 Bright Data credits."}</span>
+        </div>
+        {error && <p className="text-sm text-red-700">{error}</p>}
+      </div>
+
+      {d && (
+        <div className={`rounded-lg border p-3 text-xs ${d.withSold === 0 ? "border-red-200 bg-red-50 text-red-800" : "border-zinc-200 bg-white text-zinc-600"}`}>
+          <p>Last run: read {leaves.length} categories ({leaves.map((l) => l.name).join(", ")}). Total so far: {scanned.listings} eBay listings in {scanned.products} products.</p>
+          <p className="mt-1">Asked eBay for the sold count of {d.asked} listings: <b>{d.withSold} came back with a number</b>.</p>
+          {d.withSold === 0 && <p className="mt-1">eBay isn&apos;t giving sold counts, so I can&apos;t rank by sales{d.firstError ? ` (eBay said: ${d.firstError})` : ""}. Tell me and we&apos;ll switch to a workaround.</p>}
+          {d.withSold > 0 && d.withSold < d.asked / 2 && <p className="mt-1">Many listings hide their sold count, so sales figures below are a floor, not the full picture.</p>}
+          {d.rootsFailed.length > 0 && <p className="mt-1">Couldn&apos;t read these eBay departments: {d.rootsFailed.join(", ")}.</p>}
+        </div>
+      )}
+
+      {results.length > 0 && (
+        <div className="rounded-lg border border-zinc-200 bg-white p-3 grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs text-zinc-600">
+          <label>Net profit at least $<input inputMode="decimal" value={fProfit} onChange={(e) => setFProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>ROI at least %<input inputMode="decimal" value={fRoi} onChange={(e) => setFRoi(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Sales a month at least<input inputMode="decimal" value={fUnits} onChange={(e) => setFUnits(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Sellers at most<input inputMode="numeric" value={fSellers} onChange={(e) => setFSellers(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Risk<select value={fRisk} onChange={(e) => setFRisk(e.target.value)} className={`${inp} w-full mt-1`}><option value="any">Any</option><option>Low</option><option>Medium</option><option>High</option></select></label>
+        </div>
+      )}
+
+      {shown.map(({ c, match: m, opp: o }) => {
+        const op = o!; const key = c.id;
+        return (
+          <div key={key} className="rounded-lg border border-zinc-200 bg-white p-3 space-y-2">
+            <div className="flex gap-3">
+              {(m?.image || c.image) && /* eslint-disable-next-line @next/next/no-img-element */ <img src={m?.image || c.image} alt="" className="h-20 w-20 rounded object-contain bg-zinc-50" />}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-medium text-zinc-900 truncate" title={c.label}>{c.label}</p>
+                  <span className={`shrink-0 rounded px-2 py-0.5 text-xs ${BADGE[op.verdict]}`}>{op.verdict} · {op.score}</span>
+                </div>
+                <p className="text-xs text-zinc-500 truncate">{m?.brand ? `${m.brand} · ` : ""}{c.model.length ? `Model ${c.model[0].toUpperCase()} · ` : ""}{c.catName}</p>
+                <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs sm:grid-cols-4">
+                  <span>Buy on Amazon <b>{usd(op.cost)}</b> <i className="text-zinc-400">(Amazon)</i></span>
+                  <span>Sell for about <b>{usd(op.sell)}</b> <i className="text-zinc-400">(estimated)</i></span>
+                  <span>Net profit <b className={op.net >= money.minProfit ? "text-emerald-700" : "text-red-700"}>{usd(op.net)}</b> <i className="text-zinc-400">(estimated)</i></span>
+                  <span>Margin {(op.margin * 100).toFixed(0)}% · ROI {(op.roi * 100).toFixed(0)}%</span>
+                  <span>Sold on eBay <b>{c.demand.soldTotal}</b> <i className="text-zinc-400">(eBay count, {c.demand.withSold} listing{c.demand.withSold === 1 ? "" : "s"})</i></span>
+                  <span>About {c.demand.perMonth.toFixed(1)} a month <i className="text-zinc-400">(at least)</i></span>
+                  <span>{c.sellers} seller{c.sellers === 1 ? "" : "s"}, {c.listings} listing{c.listings === 1 ? "" : "s"}</span>
+                  <span>≈ ${op.monthlyProfit.toFixed(0)} a month for you{op.daysPerSale ? `, a sale every ~${Math.round(op.daysPerSale)} days` : ""}</span>
+                </div>
+              </div>
+            </div>
+            {op.flags.length > 0 && <ul className="text-xs space-y-0.5">{op.flags.map((f, i) => <li key={i} className={f.level === "warn" ? "text-amber-700" : "text-zinc-500"}>{f.level === "warn" ? "⚠ " : "• "}{f.text}</li>)}</ul>}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <button onClick={() => setOpen(open === key ? "" : key)} className="underline text-zinc-700">{open === key ? "Hide research" : "Why this score / see the research"}</button>
+              {m && <a href={m.url} target="_blank" rel="noreferrer" className="underline text-zinc-700">Amazon page</a>}
+              <a href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(c.amazonQuery)}&LH_Sold=1&LH_Complete=1&LH_ItemCondition=1000`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Sold on eBay</a>
+              <a href={`https://www.ebay.com/sh/research?marketplace=EBAY-US&keywords=${encodeURIComponent(c.amazonQuery)}&dayRange=90&tabName=SOLD`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Product Research (90 days)</a>
+              {m && <button onClick={() => onImport(m.url)} className="rounded bg-zinc-900 px-2.5 py-1 text-white">Import this</button>}
+            </div>
+            {open === key && (
+              <div className="rounded bg-zinc-50 p-3 text-xs space-y-2 text-zinc-700">
+                <div><p className="font-medium">Why {op.score}</p><ul className="list-disc pl-4">{op.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul></div>
+                <p>Amazon match: {m!.title.slice(0, 110)} ({m!.how === "upc" ? "same UPC, verified" : m!.how === "model" ? "same model number" : "title match only"}). eBay prices run {usd(c.prices.min)} to {usd(c.prices.max)}, median {usd(c.prices.median)}; the price above is the lower quarter so you stay competitive. Fees use your calculator numbers.</p>
+                <div><p className="font-medium">eBay listings checked</p><ul className="space-y-0.5">{c.examples.map((e, i) => <li key={i}><a href={e.url} target="_blank" rel="noreferrer" className="underline">{e.title.slice(0, 80)}</a> · {usd(e.price)} · {e.seller}{e.sold !== undefined ? ` · ${e.sold} sold` : " · sold count hidden"}</li>)}</ul></div>
+                <p className="text-zinc-500">Sold counts are eBay&apos;s lifetime number for each listing; the monthly rate divides by how long the listing has existed. They are a floor because only some listings were checked. Confirm with Product Research before you buy.</p>
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {d && !busy && results.length === 0 && d.withSold > 0 && (
+        <p className="text-sm text-zinc-600">Nothing worth showing yet. {waiting.length ? `${waiting.length} more leads are waiting: use "Check the next leads", or discover more categories.` : "Press Discover more to scan new categories."}</p>
+      )}
+      {results.length > 0 && shown.length === 0 && <p className="text-sm text-zinc-600">Your filters hide all {results.length} results.</p>}
+
+      {dropped.length > 0 && (
+        <details className="text-xs text-zinc-500"><summary className="cursor-pointer">Looked at but dropped ({dropped.length})</summary>
+          <ul className="mt-2 space-y-1">{dropped.map((x, i) => <li key={i}>{x.label.slice(0, 70)}: {x.why}</li>)}</ul></details>
+      )}
+    </div>
+  );
+}

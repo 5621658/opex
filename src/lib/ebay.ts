@@ -328,3 +328,92 @@ export async function createDraft(p: Product, prior: DraftProgress = {}, onProgr
 
   return { sku: baseSku, groupKey: hasVars ? baseSku : undefined, offerIds: Object.values(progress.offers!), warnings: [...new Set(warnings)], progress };
 }
+
+// ---------------- Discovery: listings that actually sell (Browse API) ----------------
+export type Listing = {
+  itemId: string; title: string; price: number; ship: number; url: string; image: string;
+  seller: string; feedback: number; catId: string; catName: string; variation: boolean;
+};
+export type ListingSearch = { q?: string; categoryId?: string; minPrice: number; maxPrice: number };
+
+/** One Browse search, best match order (eBay already ranks by relevance and popularity). Up to 200 new, fixed-price US-deliverable listings. */
+export async function searchListings(s: ListingSearch): Promise<{ total: number; items: Listing[] }> {
+  if (!s.q && !s.categoryId) throw new EbayError("Give a search word or pick a category.", {}, 400);
+  const params: Record<string, string> = {
+    limit: "200",
+    filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${Math.max(1, s.minPrice)}..${Math.max(s.minPrice + 1, s.maxPrice)}],priceCurrency:USD`,
+  };
+  if (s.q) params.q = s.q.slice(0, 100);
+  if (s.categoryId) params.category_ids = s.categoryId;
+  const res = await call(`/buy/browse/v1/item_summary/search?${new URLSearchParams(params)}`, { token: await appToken(), lang: false });
+  assertOk(res, "eBay search");
+  const items: Listing[] = (res.json.itemSummaries ?? []).map((i: any) => {
+    const catId = String(i.leafCategoryIds?.[0] ?? i.categories?.[0]?.categoryId ?? "");
+    const ship = Number(i.shippingOptions?.[0]?.shippingCost?.value ?? 0);
+    return {
+      itemId: String(i.itemId ?? ""), title: String(i.title ?? ""), price: Number(i.price?.value ?? 0), ship: Number.isFinite(ship) ? ship : 0,
+      url: String(i.itemWebUrl ?? ""), image: String(i.image?.imageUrl ?? i.thumbnailImages?.[0]?.imageUrl ?? ""),
+      seller: String(i.seller?.username ?? ""), feedback: Number(i.seller?.feedbackScore ?? 0), catId,
+      catName: String((i.categories ?? []).find((c: any) => String(c.categoryId) === catId)?.categoryName ?? ""),
+      variation: !!i.itemGroupType || /^v1\|\d+\|(?!0$)\d+$/.test(String(i.itemId ?? "")),
+    };
+  }).filter((x: Listing) => x.itemId && x.price > 0);
+  return { total: Number(res.json.total ?? 0), items };
+}
+
+export type SoldInfo = { itemId: string; ok: boolean; sold?: number; available?: number; created?: string; gtin?: string; mpn?: string; brand?: string; error?: string };
+
+/** eBay's own "X sold" number for one listing (lifetime of that listing, not per month) and when the listing was created. Missing fields stay missing. */
+export async function soldInfo(itemId: string): Promise<SoldInfo> {
+  try {
+    const res = await call(`/buy/browse/v1/item/${encodeURIComponent(itemId)}`, { token: await appToken(), lang: false });
+    if (res.status >= 400) return { itemId, ok: false, error: ebayMessage(res.json).slice(0, 120) };
+    const j = res.json;
+    const est = (j.estimatedAvailabilities ?? [])[0] ?? {};
+    const sold = Number(est.estimatedSoldQuantity);
+    const avail = Number(est.estimatedAvailableQuantity);
+    return {
+      itemId, ok: true, sold: Number.isFinite(sold) ? sold : undefined, available: Number.isFinite(avail) ? avail : undefined,
+      created: typeof j.itemCreationDate === "string" ? j.itemCreationDate : undefined,
+      gtin: typeof j.gtin === "string" ? j.gtin : undefined, mpn: typeof j.mpn === "string" ? j.mpn : undefined, brand: typeof j.brand === "string" ? j.brand : undefined,
+    };
+  } catch (e) { return { itemId, ok: false, error: (e as Error).message.slice(0, 120) }; }
+}
+
+export async function soldInfoMany(ids: string[], concurrency = 6): Promise<SoldInfo[]> {
+  const out: SoldInfo[] = new Array(ids.length); let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
+    while (next < ids.length) { const i = next++; out[i] = await soldInfo(ids[i]); }
+  }));
+  return out;
+}
+
+// ---------------- Discovery: category sweep (no search words needed) ----------------
+export type Leaf = { id: string; name: string; path: string };
+const subtreeCache = new Map<string, Leaf[]>();
+
+/** Every bottom-level category under one top-level eBay category. Cached while the server stays warm. */
+export async function leavesUnder(rootId: string): Promise<Leaf[]> {
+  const hit = subtreeCache.get(rootId); if (hit) return hit;
+  const res = await call(`/commerce/taxonomy/v1/category_tree/0/get_category_subtree?category_id=${encodeURIComponent(rootId)}`, { token: await appToken(), lang: false });
+  assertOk(res, "Category tree");
+  const out: Leaf[] = [];
+  const walk = (n: any, path: string[]) => {
+    const name = String(n?.category?.categoryName ?? ""); const id = String(n?.category?.categoryId ?? "");
+    const here = [...path, name];
+    const kids = n?.childCategoryTreeNodes;
+    if (n?.leafCategoryTreeNode || !Array.isArray(kids) || !kids.length) { if (id) out.push({ id, name, path: here.join(" > ") }); return; }
+    for (const k of kids) walk(k, here);
+  };
+  walk(res.json.categorySubtreeNode, []);
+  subtreeCache.set(rootId, out);
+  return out;
+}
+
+/** How many new, fixed-price listings in a price range a category has (one cheap call). */
+export async function listingCount(categoryId: string, minPrice: number, maxPrice: number): Promise<number> {
+  const qs = new URLSearchParams({ limit: "1", category_ids: categoryId, filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${minPrice}..${maxPrice}],priceCurrency:USD` });
+  const res = await call(`/buy/browse/v1/item_summary/search?${qs}`, { token: await appToken(), lang: false });
+  if (res.status >= 400) return 0;
+  return Number(res.json.total ?? 0);
+}
