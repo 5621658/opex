@@ -1,6 +1,7 @@
 // Pure logic for the Discover tab. No network calls here, so it can be tested on its own.
 // Everything that comes from eBay or Amazon is labelled by where it came from; guesses are labelled "estimated".
 import type { Listing, SoldInfo } from "./ebay";
+import { deliveryFactor, qualify, type Delivery, type Qualification } from "./delivery";
 
 const STOP = new Set(["the", "and", "for", "with", "of", "in", "to", "a", "an", "by", "from", "new", "pack", "set", "pcs", "pc", "piece", "pieces", "free", "shipping", "fast", "sealed", "genuine", "original", "brand", "lot", "qty", "us", "usa", "inch", "in.", "oem"]);
 const COLORS = new Set(["black", "white", "red", "blue", "green", "pink", "gray", "grey", "silver", "gold", "purple", "yellow", "orange", "brown", "beige", "navy"]);
@@ -11,10 +12,18 @@ export function tokens(title: string): string[] {
   return [...new Set(title.toLowerCase().replace(/[^a-z0-9\s-]/g, " ").split(/\s+/).map((t) => t.replace(/^-+|-+$/g, "")).filter((t) => (t.length >= 3 || /\d/.test(t)) && !STOP.has(t) && !COLORS.has(t)))];
 }
 
+/** eBay's UPC search wants the 12-digit UPC. A 13-digit code that starts with 0 is the same UPC with a zero in front. Anything else (a real EAN) is skipped, not guessed. */
+export function normUpc(u: unknown): string {
+  let d = String(u ?? "").replace(/\D/g, "");
+  if (d.length === 13 && d.startsWith("0")) d = d.slice(1);
+  if (d.length === 14 && d.startsWith("00")) d = d.slice(2);
+  return /^\d{12}$/.test(d) ? d : "";
+}
+
 export type Cluster = {
   id: string; label: string; tokens: string[]; model: string[]; path?: string;
   items: Listing[]; sellers: number;
-  prices: { min: number; p25: number; median: number; max: number };   // landed prices (item + shipping)
+  prices: { min: number; p25: number; median: number; max: number; sold?: number };   // landed prices (item + shipping); sold = typical price of listings that have sold
   image: string; catName: string;
 };
 
@@ -90,8 +99,52 @@ export function demandFor(ids: string[], infos: Map<string, SoldInfo>, now = Dat
   return { checked: ids.length, withSold, soldTotal, perMonth, oldestMonths: oldest, gtin, brand };
 }
 
+/** Price numbers for a set of listings (landed prices). `sold` is the typical price of the listings that have actually sold. */
+export function priceStats(landed: number[], sold?: number) {
+  const s = [...landed].sort((a, b) => a - b);
+  return { min: s[0] ?? 0, p25: quantile(s, 0.25), median: quantile(s, 0.5), max: s[s.length - 1] ?? 0, ...(sold !== undefined ? { sold } : {}) };
+}
+
+/** For an exact product (same UPC): which listings to ask eBay for sold counts. eBay's best-match order puts popular listings first; one per seller, no variation listings. */
+export function pickGtinSample(items: Listing[], n = 6): string[] {
+  const seen = new Set<string>(); const out: string[] = [];
+  for (const it of items) {
+    if (it.variation || seen.has(it.seller)) continue;
+    seen.add(it.seller); out.push(it.itemId);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
+/** The middle landed price of the listings that have sold at least once: what buyers have actually paid, as opposed to what sellers ask. */
+export function soldPriceOf(items: Listing[], infos: Map<string, SoldInfo>): number | undefined {
+  const v = items.filter((x) => (infos.get(x.itemId)?.sold ?? 0) > 0).map((x) => x.price + x.ship).sort((a, b) => a - b);
+  return v.length ? quantile(v, 0.5) : undefined;
+}
+
+/** Which of these Amazon records is the product with this UPC? Exact matches only; anything vaguer is left to the title matcher and marked as a guess. */
+export function matchByUpc(c: { gtin: string; tokens: string[]; model: string[]; label?: string; path?: string }, cands: AmzCand[], why?: string[]): Match | undefined {
+  const want = digits(c.gtin); let best: Match | undefined;
+  const rank = (m: Match) => (m.how === "upc" ? 0 : 1) * 1000 + (m.available === false ? 500 : 0) + (m.price ?? 9999);
+  for (const a of cands) {
+    if (!a.title) continue;
+    const bad = rejectReason({ label: c.label ?? "", path: c.path }, a);
+    if (bad) { why?.push(`"${a.title.slice(0, 50)}": ${bad}`); continue; }
+    const at = new Set(tokens(a.title + " " + (a.model ?? "")));
+    const hit = c.tokens.filter((t) => at.has(t)).length; const overlap = c.tokens.length ? hit / c.tokens.length : 0;
+    const listed = a.gtin.split(/\s+/).some((g) => digits(g) === want);
+    const searched = !listed && a.qUpc !== undefined && digits(a.qUpc) === want;
+    if (!listed && !searched) continue;
+    if (searched && overlap < 0.15) { why?.push(`"${a.title.slice(0, 50)}": found by that UPC but shares almost no words with the eBay listing.`); continue; }
+    const m: Match = { ...a, how: listed ? "upc" : "upc-search", overlap };
+    if (!best || rank(m) < rank(best)) best = m;
+  }
+  return best;
+}
+
 // ---------- money ----------
-export type Money = { ship: number; fee: number; tax: number; extra: number; minProfit: number; maxCost: number };
+// extra = what you pay on top of the price when you buy: sales tax (8.25% in Sugar Land) plus anything else, as a percent. maxDays = the latest you can receive it.
+export type Money = { ship: number; fee: number; tax: number; extra: number; minProfit: number; maxCost: number; maxDays?: number };
 export function netProfit(sell: number, cost: number, m: Money) {
   const fee = sell * (m.fee / 100) * (1 + m.tax / 100);
   const costAll = cost * (1 + m.extra / 100);
@@ -100,8 +153,16 @@ export function netProfit(sell: number, cost: number, m: Money) {
 }
 
 // ---------- Amazon match ----------
-export type AmzCand = { asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string; available?: boolean; bought?: string; cats?: string };
-export type Match = AmzCand & { how: "upc" | "model" | "title"; overlap: number };
+// A "source" is where you would buy the item: an Amazon page, a Best Buy sale item, or a deal you typed in. `asin` is the unique id (Best Buy ones start with "bb", typed ones with "m").
+export type AmzCand = {
+  asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string; available?: boolean; bought?: string; cats?: string;
+  src?: "amazon" | "bestbuy" | "manual"; regular?: number; fetchedAt?: number; qUpc?: string;
+  store?: string;           // display name of where you'd buy it (manual checks: "TikTok Shop", "Target"…)
+  delivery?: Delivery;      // how and when it gets to you, and how that is known (see delivery.ts)
+};
+// upc = the source page itself lists the same UPC; upc-search = found by searching that UPC but the page doesn't print it; model/title = guesses
+export type Match = AmzCand & { how: "upc" | "upc-search" | "model" | "title"; overlap: number };
+export type Tier = "verified" | "estimated" | "speculative";
 
 // ---------- is the Amazon page even the right kind of thing? ----------
 // A shared word or two in a title proves nothing (an Amazon paperback novel was once "matched" to a Nintendo game). These checks reject outright.
@@ -176,6 +237,8 @@ export type Opportunity = {
   monthlyProfit: number; daysPerSale?: number;
   score: number; verdict: "Strong" | "Maybe" | "Weak" | "Skip";
   risk: "Low" | "Medium" | "High";
+  tier: Tier; tierWhy: string;     // verified = exact UPC match + sold evidence + stock confirmed + fresh + delivery qualified; estimated = something is missing; speculative = a guess
+  qual: Qualification; delivery?: Delivery;   // qualified = delivery within your limit is verified or confirmed for your address
   reasons: string[]; flags: Flag[];
 };
 const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
@@ -186,14 +249,19 @@ const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
  * strength of the sold evidence 15, ROI 10, how sure the Amazon match is 10, profit per sale 5. Then the whole score is scaled down
  * if you would sell fewer than 2 a month, and risks subtract.
  */
-export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: string; path?: string }, d: Demand, m: Match | undefined, money: Money): Opportunity | { skip: string } {
-  if (!m || m.price === undefined) return { skip: m ? "Amazon shows no price for the matching product." : "No matching product found on Amazon." };
+const HOUR = 3600_000;
+export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: string; path?: string }, d: Demand, m: Match | undefined, money: Money, now = Date.now()): Opportunity | { skip: string } {
+  const where = m?.store ?? (m?.src === "bestbuy" ? "Best Buy" : "Amazon");
+  if (!m || m.price === undefined) return { skip: m ? `${where} shows no price for the matching product.` : "No matching product found." };
   // saved results are re-checked with the current rules, so a match found by an older version can't stay on the list
   const bad = rejectReason({ label: c.label ?? "", path: c.path }, m); if (bad) return { skip: bad };
-  if (m.available === false) return { skip: "Amazon shows it as unavailable or out of stock, so that price isn't one you can actually pay." };
-  if (m.price > money.maxCost) return { skip: `Costs $${m.price.toFixed(2)} on Amazon, over your $${money.maxCost} limit.` };
-  const sell = Math.max(c.prices.p25, 0);
-  const { fee, net, margin, roi } = netProfit(sell, m.price, money);
+  if (m.available === false) return { skip: `${where} shows it as unavailable or out of stock, so that price isn't one you can actually pay.` };
+  const dl = m.delivery; const dlvCost = dl?.shipCost ?? 0; const buy = m.price + dlvCost;   // what you pay the store: price plus any delivery charge
+  if (buy > money.maxCost) return { skip: `Costs $${buy.toFixed(2)} at ${where}${dlvCost ? ` ($${m.price.toFixed(2)} + $${dlvCost.toFixed(2)} delivery)` : ""}, over your $${money.maxCost} limit.` };
+  // What you can count on selling for: the cheaper quarter of today's listings, or what listings that have really sold are priced at, whichever is LOWER.
+  const sold = c.prices.sold;
+  const sell = Math.max(sold !== undefined ? Math.min(c.prices.p25, sold) : c.prices.p25, 0);
+  const { fee, net, margin, roi } = netProfit(sell, buy, money);
   const reasons: string[] = []; const flags: Flag[] = [];
 
   const yourUnits = d.perMonth / (c.sellers + 1);
@@ -204,15 +272,22 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   const sCompete = clamp(1 - (c.sellers - 1) / 24);            // 1 seller = 1, 25+ sellers = 0
   const ev = clamp(d.withSold / 3) * 0.5 + clamp(d.soldTotal / 20) * 0.5;
   const sRoi = clamp(roi / 0.6);
-  const sMatch = m.how === "upc" ? 1 : m.how === "model" ? 0.8 : 0.3;
+  const sMatch = m.how === "upc" ? 1 : m.how === "upc-search" ? 0.9 : m.how === "model" ? 0.8 : 0.3;
   const sPer = clamp(net / (money.minProfit * 1.5));
   let score = 100 * (0.45 * sMonthly + 0.15 * sCompete + 0.15 * ev + 0.1 * sRoi + 0.1 * sMatch + 0.05 * sPer);
   // a product that rarely sells can't be rescued by a big margin: scale everything by how often it realistically sells for you
   score *= 0.1 + 0.9 * clamp(yourUnits / 2);
+  // delivery is the first priority: faster and better-verified arrival ranks higher, unknown arrival ranks lower
+  const qual = qualify(dl, money.maxDays ?? 3, now);
+  score *= deliveryFactor(dl);
 
+  const taxNote = money.extra > 0 ? ` including ${money.extra}% sales tax and extras` : "";
+  reasons.push(`Cost $${buy.toFixed(2)} at ${where}${dlvCost ? ` (with $${dlvCost.toFixed(2)} delivery)` : ""}; with eBay's fee and your label, net $${net.toFixed(2)} per sale${taxNote}.`);
+  reasons.push(`Delivery: ${qual.why}`);
   reasons.push(`Expected profit about $${monthlyProfit.toFixed(0)} a month ($${net.toFixed(2)} per sale × ${yourUnits.toFixed(1)} sales a month for your share).`);
   reasons.push(d.withSold ? `eBay shows ${d.soldTotal} sold across ${d.withSold} listing${d.withSold === 1 ? "" : "s"} checked, about ${d.perMonth.toFixed(1)} a month.` : "eBay gave no sold counts for this product.");
   reasons.push(`${c.sellers} seller${c.sellers === 1 ? "" : "s"} in the search results.`);
+  reasons.push(sold !== undefined ? `Sell price $${sell.toFixed(2)}: the lower of the cheaper-quarter asking price ($${c.prices.p25.toFixed(2)}) and the price of listings that have sold ($${sold.toFixed(2)}). Asking prices alone can be optimistic.` : `Sell price $${sell.toFixed(2)} is the cheaper-quarter asking price. No listing with a sale was found to confirm buyers pay it.`);
 
   if (net < money.minProfit) { score = Math.min(score, 30); flags.push({ level: "warn", text: `Net profit $${net.toFixed(2)} is under your $${money.minProfit} minimum.` }); }
   if (d.withSold === 0) { score = Math.min(score, 25); flags.push({ level: "warn", text: "No sold evidence from eBay. Check Product Research before buying." }); }
@@ -221,20 +296,41 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   if (m.how === "title") { score = Math.min(score, 64); flags.push({ level: "warn", text: "Amazon match is by title only. Open the Amazon page and confirm it's the exact same product and model before buying." }); }
   // an Amazon price far below eBay's is far more often a different product (a case, a code card, another platform) than a bargain
   const ratio = m.price / Math.max(sell, 1);
-  if (m.how !== "upc" && ratio < 0.3) { score = Math.min(score, 40); flags.push({ level: "warn", text: `Amazon's price is only ${Math.round(ratio * 100)}% of what eBay buyers pay. That's usually a different product, not a bargain. Compare the two pages.` }); }
+  if (m.how !== "upc" && m.how !== "upc-search" && ratio < 0.3) { score = Math.min(score, 40); flags.push({ level: "warn", text: `Amazon's price is only ${Math.round(ratio * 100)}% of what eBay buyers pay. That's usually a different product, not a bargain. Compare the two pages.` }); }
   const clash = c.label ? conflicts(`${c.label} ${c.path ?? ""}`, m.title) : [];
-  if (clash.length && m.how !== "upc") { score = Math.min(score, 45); for (const x of clash) flags.push({ level: "warn", text: x }); }
-  if (m.available === undefined) flags.push({ level: "info", text: "Couldn't confirm Amazon has it in stock." });
+  if (clash.length && m.how !== "upc" && m.how !== "upc-search") { score = Math.min(score, 45); for (const x of clash) flags.push({ level: "warn", text: x }); }
+  if (m.available === undefined) flags.push({ level: "info", text: `Couldn't confirm ${where} has it in stock.` });
+  if (m.src === "manual") flags.push({ level: "info", text: "You entered the price and UPC yourself, so Opex can't check them against the store's page. Make sure the UPC on the box matches." });
+  if (m.src !== "bestbuy" && dl && dl.status !== "blocked" && dl.shipCost === undefined) flags.push({ level: "info", text: "The delivery charge wasn't stated, so it's counted as free. If the store charges for delivery, your profit is lower." });
+  if (m.how === "upc-search") flags.push({ level: "info", text: "Found by searching the UPC, but the Amazon page doesn't print that UPC. Glance at the page to confirm it's the same product." });
   if (m.how === "model") flags.push({ level: "info", text: "Amazon match is by model number, not UPC." });
   if (/\b(renewed|refurbished|used|open box)\b/i.test(m.title)) { score -= 20; flags.push({ level: "warn", text: "Amazon item looks renewed or used. eBay listing is for new." }); }
   if (c.prices.max > c.prices.min * 3) flags.push({ level: "info", text: "Prices on eBay vary a lot, so the matching may be loose." });
   if (d.oldestMonths > 0 && d.oldestMonths < 2) { score *= 0.85; flags.push({ level: "warn", text: "The listings checked are under 2 months old. New releases and hyped items sell fast, then fade, and are often sold out at Amazon. Check the 90-day sold numbers." }); }
+  const onSale = m.regular !== undefined && m.regular > m.price * 1.15;
+  if (onSale) { score *= 0.9; flags.push({ level: "info", text: `On sale at ${where} (was $${m.regular!.toFixed(2)}). A sale ends and stock runs out, so this is a one-time buy, not a repeatable supply. The monthly figure is the market's, not a promise you can keep buying.` }); }
+  const ageH = m.fetchedAt ? (now - m.fetchedAt) / HOUR : 0;
+  if (ageH > 24) flags.push({ level: "warn", text: `The ${where} price is ${Math.round(ageH)} hours old. Sale prices change fast: re-check it before you buy.` });
   if (m.brand && !/^(generic|unbranded)$/i.test(m.brand)) flags.push({ level: "info", text: `Brand: ${m.brand}. Some brands block resellers or file takedowns on eBay.` });
 
   score = Math.round(clamp(score / 100) * 100);
   const risk: Opportunity["risk"] = flags.filter((f) => f.level === "warn").length >= 2 ? "High" : flags.some((f) => f.level === "warn") ? "Medium" : "Low";
-  const verdict: Opportunity["verdict"] = net < money.minProfit || d.withSold === 0 ? "Weak" : score >= 65 ? "Strong" : score >= 45 ? "Maybe" : "Weak";
-  return { sell, cost: m.price, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, reasons, flags };
+  const verdict: Opportunity["verdict"] = net < money.minProfit || d.withSold === 0 ? "Weak" : score >= 60 ? "Strong" : score >= 35 ? "Maybe" : "Weak";
+  // how much to trust it: verified needs an exact UPC match, sales seen on at least 2 listings, stock confirmed and a fresh price
+  let tier: Tier; let tierWhy: string;
+  if (m.how === "title" || m.how === "model") { tier = "speculative"; tierWhy = m.how === "title" ? "Matched by title only: could be a different product." : "Matched by model number, not UPC."; }
+  else {
+    const gaps: string[] = [];
+    if (m.how !== "upc") gaps.push("the source page doesn't print the UPC");
+    if (d.withSold < 2 || d.soldTotal < 3) gaps.push(`sales were seen on only ${d.withSold} listing${d.withSold === 1 ? "" : "s"} (${d.soldTotal} sold)`);
+    if (m.available !== true) gaps.push("stock isn't confirmed");
+    if (ageH > 24) gaps.push("the price is more than a day old");
+    if (m.src === "manual") gaps.push("the UPC was typed in by you, not read from the store's page");
+    if (qual.q !== "qualified") gaps.push(qual.q === "unqualified" ? "it can't reach you within your limit" : "delivery to you isn't confirmed");
+    tier = gaps.length ? "estimated" : "verified";
+    tierWhy = gaps.length ? `Exact UPC match, but ${gaps.join("; ")}.` : "Exact UPC match, sales seen on several listings, in stock, price fresh, delivery to you confirmed.";
+  }
+  return { sell, cost: buy, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, tier, tierWhy, qual, delivery: dl, reasons, flags };
 }
 
 // ---------- learning from what was dropped, so credits aren't spent on leads that will fail ----------

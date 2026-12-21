@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { competitionVerdict, finalVerdict, median, priceFor, searchWords, type Settings } from "@/lib/research";
+import { readBuyTax } from "@/lib/tax";
 
 type Amz = { input: string; asin?: string; url?: string; title?: string; brand?: string; image?: string | null; gtin?: string; price?: number; maxPrice?: number; variations?: number; error?: string };
 type Ebay = { query: string; byGtin: boolean; total: number; matched: number; prices: number[]; cheapest: { title: string; price: number; url: string; seller: string }[] };
@@ -24,7 +25,7 @@ export default function Research({ onImport }: { onImport: (url: string) => void
   useEffect(() => { setShip(get("calc:lastShip") ?? ""); setProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60"); }, []);
   const settings: Settings = {
     ship: n(ship), profit: n(profit, 15), maxCost: n(maxCost, 60),
-    fee: n(get("calc:fee"), 14.61), tax: n(get("calc:tax"), 10), extra: n(get("calc:extra"), 0),
+    fee: n(get("calc:fee"), 14.61), tax: n(get("calc:tax"), 10), extra: n(readBuyTax(), 8.25),
   };
   const patch = (key: string, p: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...p } : r)));
 

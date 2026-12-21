@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { requireAuth } from "@/lib/session";
 import { searchListings, soldInfoMany } from "@/lib/ebay";
-import { clusterListings, demandFor, pickSamples } from "@/lib/discover";
+import { clusterListings, demandFor, pickSamples, soldPriceOf } from "@/lib/discover";
 import { pickLeaves } from "@/lib/sweep";
 import { searchWords } from "@/lib/research";
 
@@ -48,7 +48,7 @@ export async function POST(req: Request) {
       return {
         id: c.id, label: c.label, tokens: c.tokens.slice(0, 30), model: c.model.slice(0, 6), image: c.image, catName: c.catName,
         path: `${leafPath.get(c.id.split("-")[0]) ?? ""} ${sampleInfo.find((i) => i?.platform)?.platform ?? ""}`.trim(),
-        listings: c.items.length, sellers: c.sellers, prices: c.prices, demand: d, amazonQuery: q,
+        listings: c.items.length, sellers: c.sellers, prices: { ...c.prices, ...(soldPriceOf(c.items, map) !== undefined ? { sold: soldPriceOf(c.items, map) } : {}) }, demand: d, amazonQuery: q,
         examples: c.items.slice(0, 5).map((x) => ({ title: x.title, price: x.price + x.ship, url: x.url, seller: x.seller, sold: map.get(x.itemId)?.sold })),
       };
     }).filter((c) => c.demand.withSold > 0)

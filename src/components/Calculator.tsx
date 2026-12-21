@@ -1,10 +1,11 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { Variation } from "@/lib/types";
+import { DEFAULT_BUY_TAX, readBuyTax } from "@/lib/tax";
 
 // Calibrated to a real sale: $54.99 item, free shipping, 10% tax -> order total $60.49, eBay fee $8.84 (14.61% of total).
 // Net = price - fee - label - cost, where fee = rate * price * (1 + tax) (eBay charges fees on tax too).
-const DEFAULTS = { fee: "14.61", tax: "10", profit: "10", extra: "0" };
+const DEFAULTS = { fee: "14.61", tax: "10", profit: "10", extra: DEFAULT_BUY_TAX };
 const n = (s: string) => { const v = parseFloat(s); return Number.isFinite(v) ? v : 0; };
 const money = (v: number) => (v < 0 ? "-" : "") + "$" + Math.abs(v).toFixed(2);
 const store = {
@@ -23,7 +24,7 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
   useEffect(() => {
     setCost(store.get(`calc:${asin}:cost`) ?? ""); setShip(store.get(`calc:${asin}:ship`) ?? store.get("calc:lastShip") ?? "");
     setFee(store.get("calc:fee") ?? DEFAULTS.fee); setTax(store.get("calc:tax") ?? DEFAULTS.tax);
-    setProfit(store.get("calc:profit") ?? DEFAULTS.profit); setExtra(store.get("calc:extra") ?? DEFAULTS.extra);
+    setProfit(store.get("calc:profit") ?? DEFAULTS.profit); setExtra(readBuyTax());
     setCustom("");
   }, [asin]);
   const upd = (k: string, set: (v: string) => void) => (v: string) => { set(v); store.set(k, v); };
@@ -78,7 +79,7 @@ export default function Calculator({ asin, price, onUse, variations, amazonPrice
           <label>Target profit $<input inputMode="decimal" value={profit} onChange={(e) => upd("calc:profit", setProfit)(e.target.value)} className={inp} /></label>
           <label>eBay fee %<input inputMode="decimal" value={fee} onChange={(e) => upd("calc:fee", setFee)(e.target.value)} className={inp} /></label>
           <label>Sales tax %<input inputMode="decimal" value={tax} onChange={(e) => upd("calc:tax", setTax)(e.target.value)} className={inp} /></label>
-          <label title="What you pay on top of Amazon's price, e.g. sales tax">Extra on Amazon price %<input inputMode="decimal" value={extra} onChange={(e) => upd("calc:extra", setExtra)(e.target.value)} className={inp} /></label>
+          <label title="What you pay on top of the store's price. Texas sales tax in Sugar Land is 8.25%. Set 0 if you buy tax-exempt.">Sales tax + extras on cost %<input inputMode="decimal" value={extra} onChange={(e) => upd("calc:extra", setExtra)(e.target.value)} className={inp} /></label>
         </div>
 
         {varMode ? (

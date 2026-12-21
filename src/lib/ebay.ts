@@ -334,31 +334,44 @@ export type Listing = {
   itemId: string; title: string; price: number; ship: number; url: string; image: string;
   seller: string; feedback: number; catId: string; catName: string; variation: boolean;
 };
-export type ListingSearch = { q?: string; categoryId?: string; minPrice: number; maxPrice: number };
+export type ListingSearch = { q?: string; categoryId?: string; gtin?: string; minPrice: number; maxPrice: number };
 
-/** One Browse search, best match order (eBay already ranks by relevance and popularity). Up to 200 new, fixed-price US-deliverable listings. */
-export async function searchListings(s: ListingSearch): Promise<{ total: number; items: Listing[] }> {
-  if (!s.q && !s.categoryId) throw new EbayError("Give a search word or pick a category.", {}, 400);
-  const params: Record<string, string> = {
-    limit: "200",
-    filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${Math.max(1, s.minPrice)}..${Math.max(s.minPrice + 1, s.maxPrice)}],priceCurrency:USD`,
+const mapListing = (i: any): Listing => {
+  const catId = String(i.leafCategoryIds?.[0] ?? i.categories?.[0]?.categoryId ?? "");
+  const ship = Number(i.shippingOptions?.[0]?.shippingCost?.value ?? 0);
+  return {
+    itemId: String(i.itemId ?? ""), title: String(i.title ?? ""), price: Number(i.price?.value ?? 0), ship: Number.isFinite(ship) ? ship : 0,
+    url: String(i.itemWebUrl ?? ""), image: String(i.image?.imageUrl ?? i.thumbnailImages?.[0]?.imageUrl ?? ""),
+    seller: String(i.seller?.username ?? ""), feedback: Number(i.seller?.feedbackScore ?? 0), catId,
+    catName: String((i.categories ?? []).find((c: any) => String(c.categoryId) === catId)?.categoryName ?? ""),
+    variation: !!i.itemGroupType || /^v1\|\d+\|(?!0$)\d+$/.test(String(i.itemId ?? "")),
   };
-  if (s.q) params.q = s.q.slice(0, 100);
-  if (s.categoryId) params.category_ids = s.categoryId;
+};
+
+/**
+ * One Browse search. By category or words: best match order, up to 200 new, fixed-price US-deliverable listings in a price range.
+ * By UPC: every brand-new, fixed-price listing of that exact product located in the US (no price range), which is the market you would join.
+ */
+export async function searchListings(s: ListingSearch): Promise<{ total: number; items: Listing[] }> {
+  if (!s.q && !s.categoryId && !s.gtin) throw new EbayError("Give a search word, a UPC or pick a category.", {}, 400);
+  const params: Record<string, string> = s.gtin
+    ? { limit: "200", gtin: s.gtin, filter: "conditionIds:{1000},buyingOptions:{FIXED_PRICE},itemLocationCountry:US,deliveryCountry:US" }
+    : { limit: "200", filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${Math.max(1, s.minPrice)}..${Math.max(s.minPrice + 1, s.maxPrice)}],priceCurrency:USD` };
+  if (s.q && !s.gtin) params.q = s.q.slice(0, 100);
+  if (s.categoryId && !s.gtin) params.category_ids = s.categoryId;
   const res = await call(`/buy/browse/v1/item_summary/search?${new URLSearchParams(params)}`, { token: await appToken(), lang: false });
   assertOk(res, "eBay search");
-  const items: Listing[] = (res.json.itemSummaries ?? []).map((i: any) => {
-    const catId = String(i.leafCategoryIds?.[0] ?? i.categories?.[0]?.categoryId ?? "");
-    const ship = Number(i.shippingOptions?.[0]?.shippingCost?.value ?? 0);
-    return {
-      itemId: String(i.itemId ?? ""), title: String(i.title ?? ""), price: Number(i.price?.value ?? 0), ship: Number.isFinite(ship) ? ship : 0,
-      url: String(i.itemWebUrl ?? ""), image: String(i.image?.imageUrl ?? i.thumbnailImages?.[0]?.imageUrl ?? ""),
-      seller: String(i.seller?.username ?? ""), feedback: Number(i.seller?.feedbackScore ?? 0), catId,
-      catName: String((i.categories ?? []).find((c: any) => String(c.categoryId) === catId)?.categoryName ?? ""),
-      variation: !!i.itemGroupType || /^v1\|\d+\|(?!0$)\d+$/.test(String(i.itemId ?? "")),
-    };
-  }).filter((x: Listing) => x.itemId && x.price > 0);
+  const items: Listing[] = (res.json.itemSummaries ?? []).map(mapListing).filter((x: Listing) => x.itemId && x.price > 0);
   return { total: Number(res.json.total ?? 0), items };
+}
+
+/** Run many async jobs a few at a time, and stop starting new ones once the deadline passes (the rest come back undefined). */
+export async function pool<T, R>(list: T[], concurrency: number, deadlineMs: number, fn: (x: T) => Promise<R>): Promise<(R | undefined)[]> {
+  const out: (R | undefined)[] = new Array(list.length); let next = 0; const stop = Date.now() + deadlineMs;
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, async () => {
+    while (next < list.length) { const i = next++; if (Date.now() > stop) continue; out[i] = await fn(list[i]); }
+  }));
+  return out;
 }
 
 export type SoldInfo = { itemId: string; ok: boolean; sold?: number; available?: number; created?: string; gtin?: string; mpn?: string; brand?: string; path?: string; platform?: string; error?: string };

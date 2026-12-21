@@ -256,11 +256,11 @@ export async function enrichVariationImages(
   return notes;
 }
 
-/** Find Amazon products for a search phrase (Bright Data "discover by keyword"). Costs one credit per record returned, so keep `limit` small. */
-export async function discoverAmazon(keywords: string[], limit = 3, deadlineMs = 90_000): Promise<Raw[]> {
+/** Bright Data's discovery calls. `by` is "upc" (exact barcode lookup) or "keyword". Costs one credit per record returned. */
+async function discoverRaw(by: "upc" | "keyword", input: Record<string, string>[], limit: number | undefined, deadlineMs: number): Promise<Raw[]> {
   const dataset = env("BRIGHTDATA_AMAZON_DATASET_ID", false) || "gd_l7q7dkf244hwjntr0";
-  const body = JSON.stringify({ input: keywords.map((keyword) => ({ keyword })), limit_per_input: limit });
-  const q = `dataset_id=${dataset}&notify=false&include_errors=true&format=json&type=discover_new&discover_by=keyword`;
+  const body = JSON.stringify(limit ? { input, limit_per_input: limit } : { input });
+  const q = `dataset_id=${dataset}&notify=false&include_errors=true&format=json&type=discover_new&discover_by=${by}`;
   // the reply can be a JSON array, one JSON object, newline-delimited JSON, or empty when nothing matched: read it as text and accept all of those
   const parse = (text: string): Raw[] => {
     const t = text.trim(); if (!t) return [];
@@ -269,6 +269,7 @@ export async function discoverAmazon(keywords: string[], limit = 3, deadlineMs =
     for (const line of t.split(/\r?\n/)) { const l = line.trim(); if (!l) continue; try { const j = JSON.parse(l); if (j && typeof j === "object") rows.push(j); } catch { /* skip */ } }
     return rows;
   };
+  // Bright Data says discovery usually runs past the one-minute limit of the sync call, so a 202 with a snapshot id is the normal case
   const res = await bd(`/scrape?${q}`, { method: "POST", body });
   if (res.status === 202) { const j = await res.json().catch(() => ({})); if (j.snapshot_id) return pollSnapshot(j.snapshot_id, deadlineMs); }
   if (res.ok) {
@@ -282,3 +283,8 @@ export async function discoverAmazon(keywords: string[], limit = 3, deadlineMs =
   const { snapshot_id } = await t.json();
   return pollSnapshot(snapshot_id, deadlineMs);
 }
+
+/** Find Amazon products for search phrases (fuzzy: only for the manual tools). */
+export const discoverAmazon = (keywords: string[], limit = 3, deadlineMs = 90_000) => discoverRaw("keyword", keywords.map((keyword) => ({ keyword })), limit, deadlineMs);
+/** Find the Amazon product(s) that carry these UPC barcodes. Exact, so no guessing from titles. */
+export const discoverAmazonByUpc = (upcs: string[], deadlineMs = 240_000) => discoverRaw("upc", upcs.map((upc) => ({ upc })), undefined, deadlineMs);
