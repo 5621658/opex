@@ -106,7 +106,7 @@ export type Match = AmzCand & { how: "upc" | "model" | "title"; overlap: number 
 // ---------- is the Amazon page even the right kind of thing? ----------
 // A shared word or two in a title proves nothing (an Amazon paperback novel was once "matched" to a Nintendo game). These checks reject outright.
 const NOT_GOODS = /\b(books?|kindle( store| ebooks?)?|audible|audiobooks?|movies? ?(&|and) ?tv|cds? ?(&|and) ?vinyl|digital music|magazines?|gift cards?|prime video|apps? ?(&|and) ?games)\b/i;
-const MEDIA_TITLE = /\b(paperback|hardcover|kindle edition|audiobook|audio cd|mass market|dvd|blu-?ray|vhs|poster|art print|decal|sticker|wall art|coloring book|strategy guide|novel)\b/i;
+const MEDIA_TITLE = /\b(paperback|hardcover|kindle edition|audiobook|audio cd|mass market|dvd|blu-?ray|vhs|poster|art print|decal|sticker|wall art|coloring book|strategy guide|game guide|walkthrough|unofficial guide|hint book|novel)\b/i;
 const GAME_CATS = /video games|electronics|toys|computers|cell phones|software/i;
 export function rejectReason(c: { label: string; path?: string }, a: { title: string; cats?: string }): string | undefined {
   const ebay = `${c.label} ${c.path ?? ""}`;
@@ -139,6 +139,10 @@ export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string;
     const model = c.model.length > 0 && c.model.some((m) => at.has(m));
     const how: Match["how"] = upc ? "upc" : model ? "model" : "title";
     if (how === "title" && (overlap < 0.5 || c.model.length > 0)) continue;   // a listing with a model number must match on that number
+    if (how === "title") {   // no UPC or model number to go on: the words that make it THIS product (not "official", "new") must all be on the Amazon page
+      const key = keyTokens(c).filter((t) => t.length >= 5); const miss = key.filter((t) => !at.has(t));
+      if (key.length >= 2 && miss.length > Math.floor(key.length * 0.2)) { why?.push(`"${a.title.slice(0, 50)}": missing "${miss.slice(0, 3).join(", ")}" from eBay's title.`); continue; }
+    }
     if (how === "model" && overlap < 0.25) continue;
     const sc = (upc ? 10 : 0) + (model ? 5 : 0) + overlap;
     if (sc > bestScore) { bestScore = sc; best = { ...a, how, overlap }; }
@@ -184,6 +188,8 @@ const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
  */
 export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: string; path?: string }, d: Demand, m: Match | undefined, money: Money): Opportunity | { skip: string } {
   if (!m || m.price === undefined) return { skip: m ? "Amazon shows no price for the matching product." : "No matching product found on Amazon." };
+  // saved results are re-checked with the current rules, so a match found by an older version can't stay on the list
+  const bad = rejectReason({ label: c.label ?? "", path: c.path }, m); if (bad) return { skip: bad };
   if (m.available === false) return { skip: "Amazon shows it as unavailable or out of stock, so that price isn't one you can actually pay." };
   if (m.price > money.maxCost) return { skip: `Costs $${m.price.toFixed(2)} on Amazon, over your $${money.maxCost} limit.` };
   const sell = Math.max(c.prices.p25, 0);
@@ -229,4 +235,47 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   const risk: Opportunity["risk"] = flags.filter((f) => f.level === "warn").length >= 2 ? "High" : flags.some((f) => f.level === "warn") ? "Medium" : "Low";
   const verdict: Opportunity["verdict"] = net < money.minProfit || d.withSold === 0 ? "Weak" : score >= 65 ? "Strong" : score >= 45 ? "Maybe" : "Weak";
   return { sell, cost: m.price, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, reasons, flags };
+}
+
+// ---------- learning from what was dropped, so credits aren't spent on leads that will fail ----------
+// A "try" is one lead looked up on Amazon. It counts as a success when a trustworthy product was found at a cost you could pay
+// (a match, not out of stock, under your cost cap). Profit comes later and is judged separately.
+type Tally = Record<string, [number, number]>;   // key -> [tried, succeeded]
+export type Learn = { leaf: Tally; parent: Tally; tok: Tally; ratios: number[] };
+export const emptyLearn = (): Learn => ({ leaf: {}, parent: {}, tok: {}, ratios: [] });
+
+const GENERIC = new Set(["edition", "deluxe", "official", "universal", "series", "pro", "plus", "kit", "with", "compatible", "replacement", "ships", "today", "item", "japan"]);
+const keyTokens = (c: { tokens: string[] }) => c.tokens.filter((t) => t.length >= 4 && !GENERIC.has(t) && !/^\d+$/.test(t)).slice(0, 14);
+const leafKey = (c: { id: string }) => c.id.split("-")[0];
+const parentKey = (c: { path?: string; catName?: string }) => ((c.path ?? c.catName ?? "").split(" > ").slice(0, 3).join(" > ")).slice(0, 80);
+const bump = (t: Tally, k: string, ok: boolean) => { if (!k) return; const [a, b] = t[k] ?? [0, 0]; t[k] = [a + 1, b + (ok ? 1 : 0)]; };
+
+export function percentile(a: number[], p: number): number | undefined {
+  if (!a.length) return undefined; const s = [...a].sort((x, y) => x - y); const i = (s.length - 1) * p; const lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo);
+}
+
+/** Record what happened to one lead. `ratio` = Amazon cost / eBay price, only passed for reliable (UPC or model) matches. */
+export function learnFrom(l: Learn, c: { id: string; path?: string; catName?: string; tokens: string[] }, ok: boolean, ratio?: number): Learn {
+  const n: Learn = { leaf: { ...l.leaf }, parent: { ...l.parent }, tok: { ...l.tok }, ratios: [...l.ratios] };
+  bump(n.leaf, leafKey(c), ok); bump(n.parent, parentKey(c), ok);
+  for (const t of keyTokens(c)) bump(n.tok, t, ok);
+  if (ratio !== undefined && Number.isFinite(ratio) && ratio > 0 && ratio < 3) n.ratios = [...n.ratios, ratio].slice(-80);
+  const trim = (t: Tally) => { const e = Object.entries(t); if (e.length > 600) return Object.fromEntries(e.slice(-600)); return t; };
+  n.leaf = trim(n.leaf); n.parent = trim(n.parent); n.tok = trim(n.tok);
+  return n;
+}
+
+/** The lowest believable ratio of Amazon cost to eBay price. Starts at 0.3 (Amazon at 30% of eBay is already a very big gap), then follows what your own matches show. */
+export const ratioFloor = (l: Learn) => (l.ratios.length >= 5 ? Math.min(0.8, Math.max(0.25, percentile(l.ratios, 0.1)!)) : 0.3);
+
+const UNSOURCEABLE_TITLE = /\b(custom|handmade|hand made|made to order|one of a kind|from japan|japan import|import only|ebay exclusive|fits? (?:ford|chevy|gm|dodge|toyota|honda)|\d{2}-\d{2} (?:ford|chevy|gmc|dodge|toyota|honda|silverado|sierra|f-?150))\b/i;
+
+export function skipReason(l: Learn, c: { id: string; label: string; tokens: string[]; path?: string; catName?: string; prices: { p25: number } }, maxCost: number): string | undefined {
+  if (UNSOURCEABLE_TITLE.test(c.label)) return "Title says custom, import or vehicle-specific: those almost never have an Amazon equivalent.";
+  const lf = l.leaf[leafKey(c)]; if (lf && lf[0] >= 3 && lf[1] === 0) return `Learned: ${lf[0]} leads from this eBay category found no usable Amazon product.`;
+  const pk = l.parent[parentKey(c)]; if (pk && pk[0] >= 6 && pk[1] === 0) return `Learned: ${pk[0]} leads from "${parentKey(c).split(" > ").slice(-1)[0]}" found no usable Amazon product.`;
+  for (const t of keyTokens(c)) { const x = l.tok[t]; if (x && x[0] >= 3 && x[1] === 0) return `Learned: ${x[0]} leads mentioning "${t}" found no usable Amazon product.`; }
+  const cheapest = c.prices.p25 * ratioFloor(l);
+  if (cheapest > maxCost * 1.15) return `eBay pays about $${c.prices.p25.toFixed(0)}. Amazon prices on matches like this run at least ${Math.round(ratioFloor(l) * 100)}% of eBay's, so it would cost about $${cheapest.toFixed(0)}+, over your $${maxCost} cap.`;
+  return undefined;
 }

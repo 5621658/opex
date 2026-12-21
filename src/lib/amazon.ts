@@ -260,16 +260,25 @@ export async function enrichVariationImages(
 export async function discoverAmazon(keywords: string[], limit = 3, deadlineMs = 90_000): Promise<Raw[]> {
   const dataset = env("BRIGHTDATA_AMAZON_DATASET_ID", false) || "gd_l7q7dkf244hwjntr0";
   const body = JSON.stringify({ input: keywords.map((keyword) => ({ keyword })), limit_per_input: limit });
-  const q = `dataset_id=${dataset}&notify=false&include_errors=true&type=discover_new&discover_by=keyword`;
+  const q = `dataset_id=${dataset}&notify=false&include_errors=true&format=json&type=discover_new&discover_by=keyword`;
+  // the reply can be a JSON array, one JSON object, newline-delimited JSON, or empty when nothing matched: read it as text and accept all of those
+  const parse = (text: string): Raw[] => {
+    const t = text.trim(); if (!t) return [];
+    try { const j = JSON.parse(t); return Array.isArray(j) ? j : j && typeof j === "object" ? [j] : []; } catch { /* maybe NDJSON */ }
+    const rows: Raw[] = [];
+    for (const line of t.split(/\r?\n/)) { const l = line.trim(); if (!l) continue; try { const j = JSON.parse(l); if (j && typeof j === "object") rows.push(j); } catch { /* skip */ } }
+    return rows;
+  };
   const res = await bd(`/scrape?${q}`, { method: "POST", body });
-  if (res.status === 202) { const j = await res.json(); return pollSnapshot(j.snapshot_id, deadlineMs); }
-  if (!res.ok) {
-    // some accounts only allow the async route for discovery
-    const t = await bd(`/trigger?${q}`, { method: "POST", body });
-    if (!t.ok) throw providerError(res, await res.text());
-    const { snapshot_id } = await t.json();
-    return pollSnapshot(snapshot_id, deadlineMs);
+  if (res.status === 202) { const j = await res.json().catch(() => ({})); if (j.snapshot_id) return pollSnapshot(j.snapshot_id, deadlineMs); }
+  if (res.ok) {
+    const rows = parse(await res.text());
+    const snap = rows.length === 1 && (rows[0] as Raw).snapshot_id && !(rows[0] as Raw).asin ? String((rows[0] as Raw).snapshot_id) : "";
+    return snap ? pollSnapshot(snap, deadlineMs) : rows;
   }
-  const j = await res.json();
-  return Array.isArray(j) ? j : j ? [j] : [];
+  // some accounts only allow the async route for discovery
+  const t = await bd(`/trigger?${q}`, { method: "POST", body });
+  if (!t.ok) throw providerError(res, await res.text());
+  const { snapshot_id } = await t.json();
+  return pollSnapshot(snapshot_id, deadlineMs);
 }

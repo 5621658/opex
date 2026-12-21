@@ -64,6 +64,6 @@ export async function POST(req: Request) {
     const rest = cl.filter((c) => !results.has(c.id));
     if (rest.length) await run(rest.map((c) => c.query), 3);
     for (const c of rest) results.set(c.id, pick(c) ?? null);
-  } catch (e) { return Response.json({ error: e instanceof ImportError ? e.message : "Couldn't reach the Amazon data provider." }, { status: e instanceof ImportError && e.code === "rate_limit" ? 429 : 502 }); }
+  } catch (e) { return Response.json({ error: e instanceof ImportError ? e.message : `Amazon lookup failed: ${(e as Error).message?.slice(0, 160) ?? "unknown error"}` }, { status: e instanceof ImportError && e.code === "rate_limit" ? 429 : 502 }); }
   return Response.json({ results: cl.map((c) => ({ id: c.id, match: results.get(c.id) ?? null, why: (why.get(c.id) ?? [])[0] ?? null })), candidates: cands.length, credits });
 }

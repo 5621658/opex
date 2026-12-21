@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { evaluate, type Demand, type Match, type Money, type Opportunity } from "@/lib/discover";
+import { emptyLearn, evaluate, learnFrom, skipReason, type Demand, type Learn, type Match, type Money, type Opportunity } from "@/lib/discover";
 
 type Example = { title: string; price: number; url: string; seller: string; sold?: number };
 type Cluster = {
@@ -34,6 +34,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const [dropped, setDropped] = useState<{ label: string; why: string }[]>([]);
   const [dismissed, setDismissed] = useState<string[]>([]); const [saved, setSaved] = useState<string[]>([]); const [savedOnly, setSavedOnly] = useState(false);
   const [credits, setCredits] = useState(0);
+  const [learn, setLearn] = useState<Learn>(emptyLearn()); const learnRef = useRef<Learn>(emptyLearn()); const [saveCr, setSaveCr] = useState(0);
   const monthKey = `discover:credits:${new Date().toISOString().slice(0, 7)}`;
   const addCredits = (n: number) => { const v = num(get(monthKey), 0) + n; put(monthKey, String(v)); setCredits(v); };
 
@@ -43,6 +44,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
     try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
     setCredits(num(get(`discover:credits:${new Date().toISOString().slice(0, 7)}`), 0));
+    try { const l = JSON.parse(get("discover:learn") ?? "null"); if (l?.leaf) { learnRef.current = l; setLearn(l); } } catch { /* ignore */ }
+    setSaveCr(num(get(`discover:savedcr:${new Date().toISOString().slice(0, 7)}`), 0));
   }, []);
 
   // keep the list between visits
@@ -68,7 +71,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   // 55% of it still leaves your minimum profit. The high end is four times your cost cap (far above that is usually a different product).
   const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(20, Math.ceil((money.minProfit + money.ship) / (1 - k - 0.55) / 5) * 5), hi: Math.ceil(money.maxCost * 4) }; })();
   // which leads to look up first: sells often, few sellers, and the eBay price leaves room to buy under your cost cap
-  const leadValue = (c: Cluster) => (c.demand.perMonth / (c.sellers + 1)) * Math.min(1, Math.max(0, afford(c)) / (money.maxCost * 0.8));
+  const leadValue = (c: Cluster) => (c.demand.perMonth / (c.sellers + 1)) * Math.min(1, Math.max(0, afford(c)) / (money.maxCost * 0.8)) * (c.demand.gtin || c.model.length ? 1.3 : 1);   // a UPC or model number is an exact match, so those leads are worth more
+  const saveKey = `discover:savedcr:${new Date().toISOString().slice(0, 7)}`;
   const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
 
   async function post(url: string, body: unknown) {
@@ -81,7 +85,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   /** Look up the next batch of eBay leads on Amazon, work out the profit, and add the good ones to the list. */
   async function sourceNext(candidates: Cluster[], doneNow: Set<string>): Promise<number> {
     const drop: { label: string; why: string }[] = [];
-    const lead: Cluster[] = [];
+    const lead: Cluster[] = []; let learnNow = learnRef.current; let skippedFree = 0;
     for (const c of [...candidates].sort((a, b) => leadValue(b) - leadValue(a))) {
       if (doneNow.has(c.id)) continue;
       if (lead.length >= BATCH) break;
@@ -89,6 +93,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       if (isExcluded(c.label)) { drop.push({ label: c.label, why: "On your exclude list." }); doneNow.add(c.id); continue; }
       const a = afford(c);
       if (a < 10) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
+      const sk = skipReason(learnNow, c, money.maxCost);   // what earlier dropped leads taught us: don't spend credits on leads that look like them
+      if (sk) { drop.push({ label: c.label, why: sk }); doneNow.add(c.id); skippedFree++; continue; }
       lead.push(c);
     }
     let matched: Matched[] = [];
@@ -99,6 +105,9 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       if (typeof src.credits === "number") addCredits(src.credits);
       for (const c of lead) {
         const r = rs.find((x) => x.id === c.id);
+        // learn from every lookup: did eBay's product exist on Amazon at all? and how does Amazon's price compare to eBay's for exact (UPC / model) matches?
+        const exact = r?.match && r.match.how !== "title" && r.match.price ? r.match.price / Math.max(1, c.prices.p25) : undefined;
+        learnNow = learnFrom(learnNow, c, !!r?.match, exact);
         if (r?.match) matched.push({ c, match: r.match });
         else drop.push({ label: c.label, why: r?.why ? `No usable Amazon match. Closest result rejected: ${r.why}` : "No matching product found on Amazon." });
         doneNow.add(c.id);
@@ -106,6 +115,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     }
     // results keep the raw match, and profit is worked out at display time, so changing your label cost or minimum profit updates the list instantly
     const goodNow = matched.filter((x) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; }).length;
+    learnRef.current = learnNow; setLearn(learnNow); put("discover:learn", JSON.stringify(learnNow));
+    if (skippedFree) { const v = num(get(saveKey), 0) + skippedFree * 3; put(saveKey, String(v)); setSaveCr(v); }
     setDone(new Set(doneNow));
     setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.c.id === p.c.id)), ...matched].slice(-60));
     setDropped((prev) => [...prev, ...drop].slice(-80));
@@ -187,7 +198,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={discover} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : results.length || pool.length ? "Discover more (new categories)" : "Discover opportunities"}</button>
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check the next {Math.min(BATCH, waiting.length)} leads on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
-          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 to 60 Bright Data credits (Discover has used about ${credits} this month, of 5,000 free).`}</span>
+          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 to 60 Bright Data credits (Discover has used about ${credits} this month, of 5,000 free).${saveCr ? ` Skipping leads that look like ones that already failed has saved about ${saveCr}.` : ""}`}</span>
         </div>
         {error && <p className="text-sm text-red-700">{error}</p>}
       </div>
@@ -271,6 +282,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
 
       {dropped.length + belowMin.length > 0 && (
         <details className="text-xs text-zinc-500"><summary className="cursor-pointer">Looked at but dropped ({dropped.length + belowMin.length})</summary>
+          <button className="mb-1 mt-1 underline" onClick={() => { const e = emptyLearn(); learnRef.current = e; setLearn(e); put("discover:learn", JSON.stringify(e)); }}>Forget what it has learned ({Object.keys(learn.leaf).length} categories, {Object.keys(learn.tok).length} words)</button>
           <ul className="mt-2 space-y-1">{[...belowMin, ...dropped].map((x, i) => <li key={i}>{x.label.slice(0, 70)}: {x.why}</li>)}</ul></details>
       )}
     </div>
