@@ -7,10 +7,10 @@ import { searchWords } from "@/lib/research";
 
 export const maxDuration = 300;
 const Body = z.object({
-  leaves: z.number().int().min(2).max(16).default(10),
+  leaves: z.number().int().min(2).max(30).default(24),
   seen: z.array(z.string().regex(/^\d{1,9}$/)).max(1500).default([]),
   minPrice: z.number().min(1).max(2000), maxPrice: z.number().min(2).max(5000),
-  budget: z.number().int().min(20).max(500).default(240),     // how many listings to ask eBay for a sold count
+  budget: z.number().int().min(20).max(500).default(320),     // how many listings to ask eBay for a sold count
 });
 
 /**

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { evaluate, type Demand, type Match, type Money, type Opportunity } from "@/lib/discover";
 
 type Example = { title: string; price: number; url: string; seller: string; sold?: number };
@@ -38,14 +38,28 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
   }, []);
 
+  // keep the list between visits
+  const loaded = useRef(false);
+  useEffect(() => {
+    try { const j = JSON.parse(get("discover:state") ?? "null"); if (j) { setPool(j.pool ?? []); setDone(new Set(j.done ?? [])); setResults(j.results ?? []); setDropped(j.dropped ?? []); } } catch { /* ignore */ }
+    loaded.current = true;
+  }, []);
+  useEffect(() => {
+    if (!loaded.current) return;
+    put("discover:state", JSON.stringify({ pool: pool.slice(0, 120), done: [...done].slice(-400), results: results.slice(0, 40), dropped: dropped.slice(-60) }));
+  }, [pool, done, results, dropped]);
+
   const money: Money = { ship: num(ship), fee: num(get("calc:fee"), 14.61), tax: num(get("calc:tax"), 10), extra: num(get("calc:extra"), 0), minProfit: num(minProfit, 15), maxCost: num(maxCost, 60) };
   const excluded = exclude.toLowerCase().split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
   const isExcluded = (title: string) => excluded.some((x) => title.toLowerCase().includes(x));
   // the most you could pay on Amazon and still make your minimum profit at the price eBay buyers are paying
   const afford = (c: Cluster) => { const k = (money.fee / 100) * (1 + money.tax / 100); return (c.prices.p25 * (1 - k) - money.ship - money.minProfit) / (1 + money.extra / 100); };
-  // eBay prices worth looking at come from your own numbers: the lowest price that could still pay your minimum profit on a cheap item,
-  // up to four times your cost cap (far above that is usually a different product or an accessory)
-  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(10, Math.ceil((money.minProfit + money.ship + 5) / (1 - k))), hi: Math.ceil(money.maxCost * 4) }; })();
+  // Which eBay prices are worth looking at comes from your own numbers. Fees, the label and your minimum profit are mostly fixed costs, so on a cheap
+  // item they eat nearly everything: at an eBay price of $40 you'd have to buy for about $10. So the low end is the price where a cost of
+  // 55% of it still leaves your minimum profit. The high end is four times your cost cap (far above that is usually a different product).
+  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(20, Math.ceil((money.minProfit + money.ship) / (1 - k - 0.55) / 5) * 5), hi: Math.ceil(money.maxCost * 4) }; })();
+  // which leads to look up first: sells often, few sellers, and the eBay price leaves room to buy under your cost cap
+  const leadValue = (c: Cluster) => (c.demand.perMonth / (c.sellers + 1)) * Math.min(1, Math.max(0, afford(c)) / (money.maxCost * 0.8));
   const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
 
   async function post(url: string, body: unknown) {
@@ -56,15 +70,16 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   }
 
   /** Look up the next batch of eBay leads on Amazon, work out the profit, and add the good ones to the list. */
-  async function sourceNext(candidates: Cluster[], doneNow: Set<string>) {
+  async function sourceNext(candidates: Cluster[], doneNow: Set<string>): Promise<number> {
     const drop: { label: string; why: string }[] = [];
     const lead: Cluster[] = [];
-    for (const c of candidates) {
+    for (const c of [...candidates].sort((a, b) => leadValue(b) - leadValue(a))) {
       if (doneNow.has(c.id)) continue;
       if (lead.length >= BATCH) break;
+      if (c.demand.perMonth < 1 || c.demand.soldTotal < 3) { drop.push({ label: c.label, why: `Only ${c.demand.soldTotal} sold (about ${c.demand.perMonth.toFixed(1)} a month) in the listings checked: too slow.` }); doneNow.add(c.id); continue; }
       if (isExcluded(c.label)) { drop.push({ label: c.label, why: "On your exclude list." }); doneNow.add(c.id); continue; }
       const a = afford(c);
-      if (a < 5) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
+      if (a < 10) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
       lead.push(c);
     }
     let rs: Result[] = [];
@@ -80,10 +95,11 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       lead.forEach((c) => doneNow.add(c.id));
     }
     const good = rs.filter((r) => r.opp && r.opp.net >= money.minProfit);
-    const bad = rs.filter((r) => !good.includes(r)).map((r) => ({ label: r.c.label, why: r.skip ?? `Net profit would be only $${r.opp!.net.toFixed(2)} (you want $${money.minProfit}).` }));
+    const bad = rs.filter((r) => !good.includes(r)).map((r) => ({ label: r.c.label, why: r.skip ?? `Amazon costs ${usd(r.opp!.cost)} but eBay pays about ${usd(r.opp!.sell)}, so profit would be only ${usd(r.opp!.net)} (you want $${money.minProfit}).` }));
     setDone(new Set(doneNow));
     setResults((prev) => [...prev, ...good].sort((a, b) => b.opp!.score - a.opp!.score));
-    setDropped((prev) => [...prev, ...drop, ...bad]);
+    setDropped((prev) => [...prev, ...drop, ...bad].slice(-80));
+    return good.length;
   }
 
   async function discover() {
@@ -92,14 +108,19 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     setError(""); setOpen("");
     put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost);
     try {
-      setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. This takes a minute or two…");
-      const s: Scan = await post("/api/discover/scan", { leaves: 10, seen, minPrice: range.lo, maxPrice: range.hi });
+      setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. This takes about a minute…");
+      const s: Scan = await post("/api/discover/scan", { leaves: 24, seen, minPrice: range.lo, maxPrice: range.hi });
       const nextSeen = [...new Set([...seen, ...s.leaves.map((l) => l.id)])].slice(-1500);
       setSeen(nextSeen); put("discover:seen", JSON.stringify(nextSeen));
       setLeaves(s.leaves); setDiag(s.diag); setScanned((p) => ({ listings: p.listings + s.scanned, products: p.products + s.products }));
       const merged = [...pool, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
       setPool(merged);
-      await sourceNext(merged, new Set(done));
+      // keep looking up leads (up to 2 batches, about 60 credits) until there are at least 5 good results on the list
+      const doneNow = new Set(done); let found = results.length;
+      for (let i = 0; i < 2 && found < 5; i++) {
+        if (!merged.some((c) => !doneNow.has(c.id))) break;
+        found += await sourceNext(merged, doneNow);
+      }
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(""); }
   }
@@ -134,14 +155,14 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={discover} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : results.length || pool.length ? "Discover more (new categories)" : "Discover opportunities"}</button>
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check the next {Math.min(BATCH, waiting.length)} leads on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
-          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 Bright Data credits.`}</span>
+          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 to 60 Bright Data credits.`}</span>
         </div>
         {error && <p className="text-sm text-red-700">{error}</p>}
       </div>
 
       {d && (
         <div className={`rounded-lg border p-3 text-xs ${d.withSold === 0 ? "border-red-200 bg-red-50 text-red-800" : "border-zinc-200 bg-white text-zinc-600"}`}>
-          <p>Last run: read {leaves.length} categories ({leaves.map((l) => l.name).join(", ")}). Total so far: {scanned.listings} eBay listings in {scanned.products} products.</p>
+          <p>Last run: read {leaves.length} categories ({leaves.slice(0, 12).map((l) => l.name).join(", ")}{leaves.length > 12 ? "…" : ""}). Total so far: {scanned.listings} eBay listings in {scanned.products} products.</p>
           <p className="mt-1">Asked eBay for the sold count of {d.asked} listings: <b>{d.withSold} came back with a number</b>.</p>
           {d.withSold === 0 && <p className="mt-1">eBay isn&apos;t giving sold counts, so I can&apos;t rank by sales{d.firstError ? ` (eBay said: ${d.firstError})` : ""}. Tell me and we&apos;ll switch to a workaround.</p>}
           {d.withSold > 0 && d.withSold < d.asked / 2 && <p className="mt-1">Many listings hide their sold count, so sales figures below are a floor, not the full picture.</p>}

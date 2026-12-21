@@ -5,8 +5,11 @@ import { leavesUnder, listingCount, type Leaf } from "./ebay";
 export const ROOTS: [string, string][] = [
   ["293", "Consumer Electronics"], ["15032", "Cell Phones & Accessories"], ["58058", "Computers, Tablets & Networking"], ["625", "Cameras & Photo"],
   ["1249", "Video Games & Consoles"], ["11700", "Home & Garden"], ["26395", "Health & Beauty"], ["1281", "Pet Supplies"], ["888", "Sporting Goods"],
-  ["220", "Toys & Hobbies"], ["12576", "Business & Industrial"], ["6028", "Car Parts & Accessories"], ["2984", "Baby"], ["619", "Musical Instruments & Gear"],
+  ["220", "Toys & Hobbies"], ["12576", "Business & Industrial"], ["2984", "Baby"], ["619", "Musical Instruments & Gear"], ["14339", "Crafts"],
 ];
+
+// bottom-level categories that can't be bought somewhere else and resold: mixed lots, "other", wholesale, services, used-only and the like
+const UNSOURCEABLE = /\b(lots?|wholesale|bulk|mixed|other|misc|miscellaneous|collections?|manuals?|publications?|software|gift cards?|tickets?|vouchers?|services?|used|for parts|vintage|antique)\b/i;
 
 const shuffle = <T,>(a: T[]) => { const x = [...a]; for (let i = x.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [x[i], x[j]] = [x[j], x[i]]; } return x; };
 
@@ -22,7 +25,7 @@ export type Picked = Leaf & { total: number };
 export async function pickLeaves(want: number, seen: Set<string>, minPrice: number, maxPrice: number, minListings = 40): Promise<{ picked: Picked[]; rootsOk: number; rootsFailed: string[] }> {
   const failed: string[] = [];
   const trees = await Promise.all(ROOTS.map(async ([id, name]) => { try { return { name, leaves: await leavesUnder(id) }; } catch { failed.push(name); return { name, leaves: [] as Leaf[] }; } }));
-  const queues = trees.map((t) => shuffle(t.leaves.filter((l) => !seen.has(l.id))));
+  const queues = trees.map((t) => shuffle(t.leaves.filter((l) => !seen.has(l.id) && !UNSOURCEABLE.test(l.name) && !UNSOURCEABLE.test(l.path.split(" > ").slice(-2).join(" ")))));
   // round-robin across top-level categories so one big department doesn't dominate
   const order: Leaf[] = [];
   for (let i = 0; order.length < want * 4 && queues.some((q) => q.length > i); i++) for (const q of queues) if (q[i]) order.push(q[i]);
