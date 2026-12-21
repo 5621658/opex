@@ -22,7 +22,7 @@ const BADGE = { Strong: "bg-emerald-100 text-emerald-800", Maybe: "bg-amber-100 
 
 export default function Discover({ onImport }: { onImport: (url: string) => void }) {
   const [ship, setShip] = useState(""); const [minProfit, setMinProfit] = useState("15"); const [maxCost, setMaxCost] = useState("60");
-  const [lo, setLo] = useState("25"); const [hi, setHi] = useState("200"); const [exclude, setExclude] = useState("");
+  const [exclude, setExclude] = useState("");
   const [fProfit, setFProfit] = useState(""); const [fRoi, setFRoi] = useState(""); const [fUnits, setFUnits] = useState(""); const [fSellers, setFSellers] = useState(""); const [fRisk, setFRisk] = useState("any");
   const [busy, setBusy] = useState(""); const [error, setError] = useState("");
   const [seen, setSeen] = useState<string[]>([]);
@@ -34,7 +34,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
 
   useEffect(() => {
     setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
-    setExclude(get("discover:exclude") ?? ""); setLo(get("discover:lo") ?? "25"); setHi(get("discover:hi") ?? "200");
+    setExclude(get("discover:exclude") ?? "");
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
   }, []);
 
@@ -43,6 +43,9 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const isExcluded = (title: string) => excluded.some((x) => title.toLowerCase().includes(x));
   // the most you could pay on Amazon and still make your minimum profit at the price eBay buyers are paying
   const afford = (c: Cluster) => { const k = (money.fee / 100) * (1 + money.tax / 100); return (c.prices.p25 * (1 - k) - money.ship - money.minProfit) / (1 + money.extra / 100); };
+  // eBay prices worth looking at come from your own numbers: the lowest price that could still pay your minimum profit on a cheap item,
+  // up to four times your cost cap (far above that is usually a different product or an accessory)
+  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(10, Math.ceil((money.minProfit + money.ship + 5) / (1 - k))), hi: Math.ceil(money.maxCost * 4) }; })();
   const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
 
   async function post(url: string, body: unknown) {
@@ -87,10 +90,10 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     if (busy) return;
     if (money.ship <= 0) { setError("Enter your shipping label cost first (it's needed to work out profit)."); return; }
     setError(""); setOpen("");
-    put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost); put("discover:lo", lo); put("discover:hi", hi);
+    put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost);
     try {
       setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. This takes a minute or two…");
-      const s: Scan = await post("/api/discover/scan", { leaves: 10, seen, minPrice: num(lo, 25), maxPrice: num(hi, 200) });
+      const s: Scan = await post("/api/discover/scan", { leaves: 10, seen, minPrice: range.lo, maxPrice: range.hi });
       const nextSeen = [...new Set([...seen, ...s.leaves.map((l) => l.id)])].slice(-1500);
       setSeen(nextSeen); put("discover:seen", JSON.stringify(nextSeen));
       setLeaves(s.leaves); setDiag(s.diag); setScanned((p) => ({ listings: p.listings + s.scanned, products: p.products + s.products }));
@@ -127,13 +130,11 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
           <label>Min profit $<input inputMode="decimal" value={minProfit} onChange={(e) => setMinProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
           <label>Max cost on Amazon $<input inputMode="decimal" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} className={`${inp} w-full mt-1`} /></label>
           <label>Never show (brands or words)<input value={exclude} onChange={(e) => setExclude(e.target.value)} className={`${inp} w-full mt-1`} placeholder="apple, nike" /></label>
-          <label>eBay price from $<input inputMode="decimal" value={lo} onChange={(e) => setLo(e.target.value)} className={`${inp} w-full mt-1`} /></label>
-          <label>to $<input inputMode="decimal" value={hi} onChange={(e) => setHi(e.target.value)} className={`${inp} w-full mt-1`} /></label>
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={discover} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : results.length || pool.length ? "Discover more (new categories)" : "Discover opportunities"}</button>
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check the next {Math.min(BATCH, waiting.length)} leads on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
-          <span className="text-xs text-zinc-500">{busy || "You don't enter anything. Opex picks categories, finds what sells on eBay, then finds where to buy it. A run uses about 30 Bright Data credits."}</span>
+          <span className="text-xs text-zinc-500">{busy || `You don't enter anything. Opex picks categories, finds what sells on eBay ($${range.lo}–$${range.hi}, worked out from your numbers), then finds where to buy it. A run uses about 30 Bright Data credits.`}</span>
         </div>
         {error && <p className="text-sm text-red-700">{error}</p>}
       </div>
