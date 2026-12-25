@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { emptyLearn, evaluate, learnFrom, normUpc, skipReason, type Demand, type Learn, type Match, type Money, type Opportunity } from "@/lib/discover";
 import { confirmDelivery } from "@/lib/delivery";
 import { readBuyTax } from "@/lib/tax";
+import { readAmazonFile, type AzRow } from "@/lib/azparse";
 
 type Example = { title: string; price: number; url: string; seller: string; sold?: number };
 type Cluster = {
@@ -57,6 +58,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const [zip, setZip] = useState("77498"); const [maxDays, setMaxDays] = useState("3"); const [taxPct, setTaxPct] = useState("8.25");
   const [clock, setClock] = useState(() => Date.now());   // ticks every few minutes so "checked 7 hours ago" becomes "check again" without a click
   const [amzNote, setAmzNote] = useState("");
+  const [azRows, setAzRows] = useState<AzRow[]>([]); const [azSeen, setAzSeen] = useState<Set<string>>(new Set()); const [azNote, setAzNote] = useState("");
   const stopRef = useRef(false); const tagRef = useRef("");   // Stop button, and the "Round 2 of 3" text that sourceNext puts in front of its own status
   const [typed, setTyped] = useState<Record<string, string>>({}); const [confirmMsg, setConfirmMsg] = useState<Record<string, string>>({});
   const monthKey = `discover:credits:${new Date().toISOString().slice(0, 7)}`;
@@ -68,6 +70,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   useEffect(() => {
     setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
     setExclude(get("discover:exclude") ?? "");
+    try { setAzSeen(new Set(JSON.parse(get("discover:azseen") ?? "[]"))); } catch { /* ignore */ }
     setZip(get("discover:zip") ?? "77498"); setMaxDays(get("discover:maxDays") ?? "3"); setTaxPct(readBuyTax());
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
     try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
@@ -85,7 +88,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     try {
       const j = JSON.parse(get("discover:state") ?? "null");
       if (j) {
-        setPool(j.pool ?? []); setDone(new Set(j.done ?? [])); setDropped(j.dropped ?? []); setFunnels((j.funnels ?? []).filter((f: { source?: string }) => f.source === "eBay best sellers"));
+        setPool(j.pool ?? []); setDone(new Set(j.done ?? [])); setDropped(j.dropped ?? []); setFunnels((j.funnels ?? []).filter((f: { source?: string }) => f.source === "eBay best sellers" || f.source === "Amazon list"));
         setResults((j.results ?? []).filter((x: Matched) => !x.match?.src || x.match.src === "amazon"));
       }
     } catch { /* ignore */ }
@@ -213,6 +216,42 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     }
   }
 
+  // ---------- Amazon list (a file from Bright Data's Amazon products dataset) -> eBay by UPC (uses eBay calls only) ----------
+  async function loadAz(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0]; e.target.value = ""; if (!f) return;
+    setError("");
+    try {
+      const r = readAmazonFile(await f.text());
+      const fresh = r.rows.filter((x) => !azSeen.has(x.upc));
+      setAzRows(r.rows);
+      const why = Object.entries(r.skipped).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, n]) => `${n} ${k}`).join(", ");
+      setAzNote(`Loaded ${r.rows.length} products with a UPC from ${r.total} records${why ? ` (left out: ${why})` : ""}. ${fresh.length} not checked yet, best sellers first. Prices come from the file, not live: confirm the price and your delivery date on Amazon before buying.`);
+    } catch (err) { setError(`Couldn't read that file: ${(err as Error).message.slice(0, 120)}. Use the CSV or JSON download from the dataset page.`); }
+  }
+  async function checkAz() {
+    if (busy || needShip()) return;
+    setError(""); setOpen(""); saveInputs(); stopRef.current = false;
+    let seenNow = new Set(azSeen); let found = 0; let batches = 0;
+    try {
+      for (let b = 1; b <= 3 && found < WANT && !stopRef.current; b++) {
+        const todo = azRows.filter((r) => !seenNow.has(r.upc)).slice(0, 150); if (!todo.length) break;
+        batches = b;
+        setBusy(`Batch ${b} of 3 (${found} found so far): checking ${todo.length} Amazon products on eBay by UPC. Free (eBay calls only). About a minute…`);
+        const j = await post("/api/discover/azlist", { rows: todo, ship: money.ship, minProfit: money.minProfit, fee: money.fee, tax: money.tax, extra: money.extra, maxCost: money.maxCost });
+        addCalls(j.calls?.ebay ?? todo.length);
+        const matched = j.results as Matched[];
+        (j.checked as string[]).forEach((u) => seenNow.add(u)); setAzSeen(new Set(seenNow)); put("discover:azseen", JSON.stringify([...seenNow].slice(-8000)));
+        setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.c.id === p.c.id)), ...matched].slice(-60));
+        setDropped((prev) => [...prev, ...(j.dropped as { label: string; why: string }[])].slice(-120));
+        setFunnels((p) => [{ at: Date.now(), source: "Amazon list", steps: j.funnel.steps }, ...p].slice(0, 4));
+        found += matched.filter((x) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; }).length;
+      }
+      if (batches) setAzNote(`Checked ${[...seenNow].length - azSeen.size} products on eBay: ${found} profitable. ${azRows.filter((r) => !seenNow.has(r.upc)).length} left in the file.`);
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(""); }
+  }
+  const azWaiting = azRows.filter((r) => !azSeen.has(r.upc)).length;
+
   async function checkMore() {
     if (busy || !waiting.length) return;
     setError("");
@@ -259,7 +298,13 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const shown = useMemo(() => good.filter((r) => hideReason(r) === null), [good, fProfit, fRoi, fUnits, fSellers, fRisk, fTier, dismissed, saved, savedOnly, exclude]);
-  const hiddenList = good.filter((r) => hideReason(r) !== null).map((r) => ({ label: r.c.label, net: r.opp!.net, why: hideReason(r)! }));
+  const hiddenList = good.filter((r) => hideReason(r) !== null).map((r) => ({ label: r.c.label, net: r.opp!.net, why: hideReason(r)!, key: keyOf(r), word: excluded.find((x) => r.c.label.toLowerCase().includes(x) || (r.match.brand ?? "").toLowerCase().includes(x)) }));
+  /** One click to undo whatever hides it: un-dismiss it, or take the word off the never-show list. Profit/ROI/other filters are cleared too. */
+  const showAgain = (h: { key: string; why: string; word?: string }) => {
+    if (h.why.startsWith("You dismissed")) setDismissed((p) => p.filter((k) => k !== h.key));
+    else if (h.word) { const next = exclude.split(/[,\n]/).map((x) => x.trim()).filter((x) => x && x.toLowerCase() !== h.word).join(", "); setExclude(next); put("discover:exclude", next); }
+    else { setFProfit(""); setFRoi(""); setFUnits(""); setFSellers(""); setFRisk("any"); setFTier("all"); setSavedOnly(false); }
+  };
   // the delivery rule splits the list: ready to buy, needs your confirmation, or can't reach you in time
   const ready = shown.filter((r) => r.opp!.qual.q === "qualified");
   const pending = shown.filter((r) => r.opp!.qual.q === "needs_check");
@@ -372,6 +417,14 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
           {busy && <button onClick={() => { stopRef.current = true; }} className="rounded border border-zinc-300 px-3 py-2 text-sm">Stop after this step</button>}
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check {Math.min(BATCH, waiting.length)} more on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
         </div>
+        <div className="border-t border-zinc-100 pt-3 space-y-2">
+          <p className="text-xs text-zinc-600"><b>Amazon list</b>: load a file from Bright Data&apos;s Amazon products dataset. It starts from Amazon products that already have a UPC, so no eBay category scan is needed.</p>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className={`rounded border border-zinc-300 px-3 py-2 text-sm ${busy ? "opacity-50" : "cursor-pointer"}`}>Load Amazon file<input type="file" accept=".csv,.json,.jsonl,.ndjson,.txt" className="hidden" disabled={!!busy} onChange={loadAz} /></label>
+            {azWaiting > 0 && !busy && <button onClick={checkAz} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white">Check {Math.min(150, azWaiting)} on eBay <span className="text-zinc-300">({azWaiting} waiting)</span></button>}
+          </div>
+          {azNote && <p className="text-xs text-zinc-500">{azNote}</p>}
+        </div>
         <p className="text-xs text-zinc-500">{busy || `Keeps scanning (up to ${ROUNDS} rounds) until it finds ${WANT} profitable products: it looks for products that sell on eBay, then finds each one on Amazon by UPC (never a title guess).`}</p>
         {error && <p className="text-sm text-red-700">{error}</p>}
         <details className="text-xs text-zinc-600">
@@ -439,8 +492,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       {hiddenList.length > 0 && (
         <div className="rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900 space-y-1">
           <p className="font-medium">{shown.length === 0 ? `${hiddenList.length} profitable ${hiddenList.length === 1 ? "product is" : "products are"} hidden by your settings, not missing:` : `${hiddenList.length} more profitable ${hiddenList.length === 1 ? "product is" : "products are"} hidden by your settings:`}</p>
-          {hiddenList.map((h, i) => <p key={i}>• {h.label.slice(0, 70)} (about ${h.net.toFixed(0)} profit): <b>{h.why}</b></p>)}
-          <p>Open Settings or Filters and clear it to see {hiddenList.length === 1 ? "it" : "them"}.</p>
+          {hiddenList.map((h, i) => <p key={i}>• {h.label.slice(0, 70)} (about ${h.net.toFixed(0)} profit): <b>{h.why}</b> <button onClick={() => showAgain(h)} className="underline ml-1">Show it again</button></p>)}
         </div>
       )}
 
