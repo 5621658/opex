@@ -334,7 +334,7 @@ export type Listing = {
   itemId: string; title: string; price: number; ship: number; url: string; image: string;
   seller: string; feedback: number; catId: string; catName: string; variation: boolean;
 };
-export type ListingSearch = { q?: string; categoryId?: string; gtin?: string; minPrice: number; maxPrice: number };
+export type ListingSearch = { q?: string; categoryId?: string; gtin?: string; minPrice: number; maxPrice: number; usOnly?: boolean };
 
 const mapListing = (i: any): Listing => {
   const catId = String(i.leafCategoryIds?.[0] ?? i.categories?.[0]?.categoryId ?? "");
@@ -358,6 +358,7 @@ export async function searchListings(s: ListingSearch): Promise<{ total: number;
     ? { limit: "200", gtin: s.gtin, filter: "conditionIds:{1000},buyingOptions:{FIXED_PRICE},itemLocationCountry:US,deliveryCountry:US" }
     : { limit: "200", filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${Math.max(1, s.minPrice)}..${Math.max(s.minPrice + 1, s.maxPrice)}],priceCurrency:USD` };
   if (s.q && !s.gtin) params.q = s.q.slice(0, 100);
+  if (s.usOnly && !s.gtin) params.filter += ",itemLocationCountry:US";
   if (s.categoryId && !s.gtin) params.category_ids = s.categoryId;
   const res = await call(`/buy/browse/v1/item_summary/search?${new URLSearchParams(params)}`, { token: await appToken(), lang: false });
   assertOk(res, "eBay search");

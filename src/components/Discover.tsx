@@ -4,6 +4,7 @@ import { emptyLearn, evaluate, learnFrom, normUpc, skipReason, type Demand, type
 import { confirmDelivery } from "@/lib/delivery";
 import { readBuyTax } from "@/lib/tax";
 import { readAmazonFile, type AzRow } from "@/lib/azparse";
+import PasteScout from "./PasteScout";
 
 type Example = { title: string; price: number; url: string; seller: string; sold?: number };
 type Cluster = {
@@ -513,6 +514,8 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
   const nDropped = dropped.length + rejected.length;
   return (
     <div className="space-y-4">
+      <PasteScout money={money} maxDays={days} excluded={excluded} onImport={onImport} />
+
       {/* 1. everything you need to start: three numbers and one button */}
       <div className="rounded-lg border border-zinc-200 bg-white p-3 space-y-3">
         <div className="grid grid-cols-3 gap-3 text-xs text-zinc-600">
