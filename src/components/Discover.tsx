@@ -21,6 +21,8 @@ const get = (k: string) => { try { return localStorage.getItem(k) ?? undefined; 
 const put = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
 const num = (s: string | undefined, d = 0) => { const v = parseFloat(s ?? ""); return Number.isFinite(v) ? v : d; };
 const usd = (v: number) => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
+const ROUNDS = 3;                 // most rounds one click will run
+const WANT = 3;                   // ...and it stops early once this many profitable products are found
 const BATCH = 10;                 // eBay leads that get an Amazon UPC lookup at a time (about 1 to 2 Bright Data credits each)
 const DAY = 24 * 3600_000;
 const today = () => new Date().toISOString().slice(0, 10);
@@ -55,6 +57,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const [zip, setZip] = useState("77498"); const [maxDays, setMaxDays] = useState("3"); const [taxPct, setTaxPct] = useState("8.25");
   const [clock, setClock] = useState(() => Date.now());   // ticks every few minutes so "checked 7 hours ago" becomes "check again" without a click
   const [amzNote, setAmzNote] = useState("");
+  const stopRef = useRef(false); const tagRef = useRef("");   // Stop button, and the "Round 2 of 3" text that sourceNext puts in front of its own status
   const [typed, setTyped] = useState<Record<string, string>>({}); const [confirmMsg, setConfirmMsg] = useState<Record<string, string>>({});
   const monthKey = `discover:credits:${new Date().toISOString().slice(0, 7)}`;
   const saveKey = `discover:savedcr:${new Date().toISOString().slice(0, 7)}`;
@@ -134,7 +137,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     }
     let matched: Matched[] = [];
     if (lead.length) {
-      setBusy(`Looking up ${lead.length} UPCs on Amazon (about ${lead.length} to ${lead.length * 2} Bright Data credits)…`);
+      setBusy(`${tagRef.current ? `${tagRef.current}looking` : "Looking"} up ${lead.length} UPCs on Amazon (about ${lead.length} to ${lead.length * 3} Bright Data credits)…`);
       const src = await post("/api/discover/source", { clusters: lead.map((c) => ({ id: c.id, label: c.label, path: c.path, tokens: c.tokens, model: c.model, gtin: c.demand.gtin })) });
       const rs = src.results as { id: string; match: Match | null; why: string | null }[];
       if (typeof src.credits === "number") addCredits(src.credits);
@@ -164,30 +167,40 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     return goodNow;
   }
 
+  /**
+   * One click keeps going until it has found WANT profitable products or has done ROUNDS rounds (each round = new eBay categories, then their UPCs on Amazon).
+   * That is what saves you from pressing the button again and again. The cap keeps one click from spending more than about 3 scans' worth of Bright Data credits.
+   */
   async function scanEbay() {
     if (busy || needShip()) return;
-    setError(""); setOpen(""); saveInputs();
+    setError(""); setOpen(""); saveInputs(); stopRef.current = false;
+    let seenNow = seen; let poolNow = pool; const doneNow = new Set(done); let found = 0; let rounds = 0;
+    const tot = { cats: 0, listings: 0, products: 0, sold: 0, upc: 0 };
     try {
-      setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. About a minute…");
-      const s: Scan = await post("/api/discover/scan", { leaves: 24, seen, minPrice: range.lo, maxPrice: range.hi });
-      const nextSeen = [...new Set([...seen, ...s.leaves.map((l) => l.id)])].slice(-1500);
-      setSeen(nextSeen); put("discover:seen", JSON.stringify(nextSeen));
-      setLeaves(s.leaves); setDiag(s.diag);
-      const merged = [...pool, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
-      setPool(merged);
-      const withUpc = s.clusters.filter((c) => normUpc(c.demand.gtin)).length;
-      const doneNow = new Set(done); let found = good.length;
-      for (let i = 0; i < 2 && found < 3; i++) {
-        if (!merged.some((c) => !doneNow.has(c.id))) break;
-        found += await sourceNext(merged, doneNow);
+      for (let r = 1; r <= ROUNDS && found < WANT && !stopRef.current; r++) {
+        rounds = r; tagRef.current = `Round ${r} of ${ROUNDS} (${found} found so far): `;
+        setBusy(`${tagRef.current}picking new eBay categories, reading their listings and asking eBay for sold counts. About a minute…`);
+        const s: Scan = await post("/api/discover/scan", { leaves: 24, seen: seenNow, minPrice: range.lo, maxPrice: range.hi });
+        seenNow = [...new Set([...seenNow, ...s.leaves.map((l) => l.id)])].slice(-1500);
+        setSeen(seenNow); put("discover:seen", JSON.stringify(seenNow));
+        setLeaves(s.leaves); setDiag(s.diag);
+        poolNow = [...poolNow, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
+        setPool(poolNow);
+        tot.cats += s.leaves.length; tot.listings += s.scanned; tot.products += s.products; tot.sold += s.clusters.length; tot.upc += s.clusters.filter((c) => normUpc(c.demand.gtin)).length;
+        addCalls(s.diag.asked + s.leaves.length + 4);
+        for (let i = 0; i < 2 && found < WANT && !stopRef.current; i++) {
+          if (!poolNow.some((c) => !doneNow.has(c.id))) break;
+          found += await sourceNext(poolNow, doneNow);
+        }
       }
-      setFunnels((p) => [{ at: Date.now(), source: "eBay best sellers", steps: [
-        { label: `eBay listings read in ${s.leaves.length} categories`, n: s.scanned }, { label: "Products (listings grouped)", n: s.products },
-        { label: "With a sold count from eBay", n: s.clusters.length }, { label: "…and a UPC on the eBay listing (needed for an exact Amazon match)", n: withUpc },
-      ] }, ...p].slice(0, 4));
-      addCalls(s.diag.asked + s.leaves.length + 4);
     } catch (e) { setError((e as Error).message); }
-    finally { setBusy(""); }
+    finally {
+      if (rounds > 0) setFunnels((p) => [{ at: Date.now(), source: "eBay best sellers", steps: [
+        { label: `eBay listings read in ${tot.cats} categories${rounds > 1 ? ` (${rounds} rounds)` : ""}`, n: tot.listings }, { label: "Products (listings grouped)", n: tot.products },
+        { label: "With a sold count from eBay", n: tot.sold }, { label: "…and a UPC on the eBay listing (needed for an exact Amazon match)", n: tot.upc },
+      ] }, ...p].slice(0, 4));
+      tagRef.current = ""; setBusy("");
+    }
   }
 
   async function checkMore() {
@@ -343,9 +356,10 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={scanEbay} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : "Find Amazon deals"}</button>
+          {busy && <button onClick={() => { stopRef.current = true; }} className="rounded border border-zinc-300 px-3 py-2 text-sm">Stop after this step</button>}
           {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check {Math.min(BATCH, waiting.length)} more on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
         </div>
-        <p className="text-xs text-zinc-500">{busy || "Finds products that sell on eBay, then looks each one up on Amazon by UPC (never a title guess)."}</p>
+        <p className="text-xs text-zinc-500">{busy || `Keeps scanning (up to ${ROUNDS} rounds) until it finds ${WANT} profitable products: it looks for products that sell on eBay, then finds each one on Amazon by UPC (never a title guess).`}</p>
         {error && <p className="text-sm text-red-700">{error}</p>}
         <details className="text-xs text-zinc-600">
           <summary className="cursor-pointer text-zinc-500">Settings</summary>

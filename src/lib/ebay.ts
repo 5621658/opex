@@ -383,12 +383,14 @@ export async function soldInfo(itemId: string): Promise<SoldInfo> {
     if (res.status >= 400) return { itemId, ok: false, error: ebayMessage(res.json).slice(0, 120) };
     const j = res.json;
     const est = (j.estimatedAvailabilities ?? [])[0] ?? {};
+    // many sellers type the UPC into the item specifics ("UPC: 0123...") and never fill eBay's own GTIN field: read it from there too, only when it is a real 12 or 13 digit code
+    const aspectUpc = (Array.isArray(j.localizedAspects) ? j.localizedAspects : []).filter((a: any) => /^(upc|ean|gtin)$/i.test(String(a?.name ?? "").trim())).map((a: any) => String(a?.value ?? "").replace(/[\s-]/g, "")).find((v: string) => /^\d{12,13}$/.test(v) && !/^0+$/.test(v));
     const sold = Number(est.estimatedSoldQuantity);
     const avail = Number(est.estimatedAvailableQuantity);
     return {
       itemId, ok: true, sold: Number.isFinite(sold) ? sold : undefined, available: Number.isFinite(avail) ? avail : undefined,
       created: typeof j.itemCreationDate === "string" ? j.itemCreationDate : undefined,
-      gtin: typeof j.gtin === "string" ? j.gtin : undefined, mpn: typeof j.mpn === "string" ? j.mpn : undefined, brand: typeof j.brand === "string" ? j.brand : undefined,
+      gtin: typeof j.gtin === "string" && j.gtin ? j.gtin : aspectUpc, mpn: typeof j.mpn === "string" ? j.mpn : undefined, brand: typeof j.brand === "string" ? j.brand : undefined,
       path: typeof j.categoryPath === "string" ? j.categoryPath.replace(/\|/g, " > ") : undefined,
       platform: (Array.isArray(j.localizedAspects) ? j.localizedAspects : []).filter((a: any) => /^(platform|format)$/i.test(String(a?.name))).map((a: any) => String(a.value)).join(" ").slice(0, 80) || undefined,
     };

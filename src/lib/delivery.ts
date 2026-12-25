@@ -138,7 +138,11 @@ export function confirmDelivery(text: string, store: string, now = Date.now(), t
 export function qualify(d: Delivery | undefined, maxDays: number, now = Date.now()): Qualification {
   if (!d || d.status === "none") return { q: "needs_check", why: d?.text ?? "No delivery information yet. Open the store's page with your ZIP set and enter the arrival date to qualify it." };
   if (d.status === "blocked") return { q: "unqualified", why: d.text };
-  if (d.days !== undefined && d.days > maxDays) return { q: "unqualified", why: `${d.text} That is ${d.days} day${d.days === 1 ? "" : "s"}; your limit is ${maxDays}.${d.status === "reported" ? " (This is for the scraper's location. Enter your own date to override.)" : ""}` };
+  if (d.days !== undefined && d.days > maxDays) {
+    // A date Amazon showed the scraper says nothing certain about YOUR address (Houston is one of Amazon's fastest areas, and Prime shortens it further), so it can slow an item down but never rule it out.
+    if (d.status === "reported") return { q: "needs_check", why: `${d.text} That is ${d.days} day${d.days === 1 ? "" : "s"} for the scraper's address and your limit is ${maxDays}, but your own date may be sooner (you have Prime). Open the page, read the date Amazon shows for your ZIP and paste it below. It only qualifies once you do.` };
+    return { q: "unqualified", why: `${d.text} That is ${d.days} day${d.days === 1 ? "" : "s"}; your limit is ${maxDays}.` };
+  }
   if (d.status === "reported") return { q: "needs_check", why: `${d.text} That is for the scraper's location, not your ZIP: confirm the date for your address before you buy.` };
   const age = (now - d.at) / 3600_000; const ttl = TTL_H[d.status];
   if (age > ttl) return { q: "needs_check", why: `${d.text} Checked ${Math.round(age)} h ago (${d.status === "verified" ? "store stock changes by the hour" : "a date read at checkout goes stale"}): check again.` };

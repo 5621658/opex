@@ -1,11 +1,12 @@
 import { leavesUnder, listingCount, type Leaf } from "./ebay";
 
-// Top-level eBay categories that hold physical goods you could buy elsewhere and resell. These are just places to look,
+// Top-level eBay categories that hold physical goods you could buy elsewhere and resell. (Business & Industrial is left out on purpose: it is mostly parts, B2B surplus and
+// items nobody sells on Amazon, and it filled one scan with Hobart mixer parts, plotters and cubicles that all died at the UPC step.) These are just places to look,
 // not products: Opex picks bottom-level categories under them at random and checks what actually sells there.
 export const ROOTS: [string, string][] = [
   ["293", "Consumer Electronics"], ["15032", "Cell Phones & Accessories"], ["58058", "Computers, Tablets & Networking"], ["625", "Cameras & Photo"],
   ["1249", "Video Games & Consoles"], ["11700", "Home & Garden"], ["26395", "Health & Beauty"], ["1281", "Pet Supplies"], ["888", "Sporting Goods"],
-  ["220", "Toys & Hobbies"], ["12576", "Business & Industrial"], ["2984", "Baby"], ["619", "Musical Instruments & Gear"], ["14339", "Crafts"],
+  ["220", "Toys & Hobbies"], ["2984", "Baby"], ["619", "Musical Instruments & Gear"], ["14339", "Crafts"],
 ];
 
 // bottom-level categories that can't be bought somewhere else and resold: mixed lots, "other", wholesale, services, used-only and the like
