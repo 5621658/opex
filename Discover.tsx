@@ -1,0 +1,428 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { emptyLearn, evaluate, learnFrom, normUpc, skipReason, type Demand, type Learn, type Match, type Money, type Opportunity } from "@/lib/discover";
+import { confirmDelivery } from "@/lib/delivery";
+import { readBuyTax } from "@/lib/tax";
+
+type Example = { title: string; price: number; url: string; seller: string; sold?: number };
+type Cluster = {
+  id: string; label: string; tokens: string[]; model: string[]; image: string; catName: string; path?: string;
+  listings: number; sellers: number; prices: { min: number; p25: number; median: number; max: number; sold?: number };
+  demand: Demand; amazonQuery: string; examples: Example[];
+};
+type Leaf = { id: string; name: string; path: string; total: number };
+type Scan = { leaves: Leaf[]; scanned: number; products: number; diag: { asked: number; answered: number; withSold: number; firstError: string | null; rootsFailed: string[]; searchErrors: number }; clusters: Cluster[] };
+type Matched = { c: Cluster; match: Match };
+type Result = Matched & { opp?: Opportunity; skip?: string };
+type Funnel = { at: number; source: string; steps: { label: string; n: number }[] };
+type Status = { brightdata: boolean; ebay: boolean };
+
+const get = (k: string) => { try { return localStorage.getItem(k) ?? undefined; } catch { return undefined; } };
+const put = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+const num = (s: string | undefined, d = 0) => { const v = parseFloat(s ?? ""); return Number.isFinite(v) ? v : d; };
+const usd = (v: number) => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
+const BATCH = 10;                 // eBay leads that get an Amazon UPC lookup at a time (about 1 to 2 Bright Data credits each)
+const DAY = 24 * 3600_000;
+const today = () => new Date().toISOString().slice(0, 10);
+const ago = (t: number) => { const m = Math.max(0, Math.round((Date.now() - t) / 60000)); return m < 2 ? "just now" : m < 90 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+
+const BADGE = { Strong: "bg-emerald-100 text-emerald-800", Maybe: "bg-amber-100 text-amber-800", Weak: "bg-zinc-100 text-zinc-600", Skip: "bg-red-100 text-red-800" } as const;
+const TIER = {
+  verified: { label: "Verified", cls: "bg-emerald-600 text-white" },
+  estimated: { label: "Estimated", cls: "bg-amber-500 text-white" },
+  speculative: { label: "Speculative", cls: "bg-zinc-400 text-white" },
+} as const;
+const TIER_RANK = { verified: 0, estimated: 1, speculative: 2 } as const;
+
+export default function Discover({ onImport }: { onImport: (url: string) => void }) {
+  const [ship, setShip] = useState(""); const [minProfit, setMinProfit] = useState("15"); const [maxCost, setMaxCost] = useState("60");
+  const [exclude, setExclude] = useState("");
+  const [fProfit, setFProfit] = useState(""); const [fRoi, setFRoi] = useState(""); const [fUnits, setFUnits] = useState(""); const [fSellers, setFSellers] = useState(""); const [fRisk, setFRisk] = useState("any");
+  const [fTier, setFTier] = useState<"verified" | "estimated" | "all">("estimated");
+  const [busy, setBusy] = useState(""); const [error, setError] = useState("");
+  const [status, setStatus] = useState<Status | null>(null);
+  const [seen, setSeen] = useState<string[]>([]);
+  const [leaves, setLeaves] = useState<Leaf[]>([]); const [diag, setDiag] = useState<Scan["diag"] | null>(null);
+  const [pool, setPool] = useState<Cluster[]>([]);            // eBay products with sold evidence, waiting for an Amazon lookup
+  const [done, setDone] = useState<Set<string>>(new Set());   // pool ids already looked up on Amazon
+  const [results, setResults] = useState<Matched[]>([]); const [open, setOpen] = useState<string>("");
+  const [dropped, setDropped] = useState<{ label: string; why: string }[]>([]);
+  const [funnels, setFunnels] = useState<Funnel[]>([]);
+  const [dismissed, setDismissed] = useState<string[]>([]); const [saved, setSaved] = useState<string[]>([]); const [savedOnly, setSavedOnly] = useState(false);
+  const [credits, setCredits] = useState(0); const [ebayCalls, setEbayCalls] = useState(0);
+  const [learn, setLearn] = useState<Learn>(emptyLearn()); const learnRef = useRef<Learn>(emptyLearn()); const [saveCr, setSaveCr] = useState(0);
+  // delivery rule: where you are, how fast it must arrive, and the sales tax you pay (shared with the Calculator)
+  const [zip, setZip] = useState("77498"); const [maxDays, setMaxDays] = useState("3"); const [taxPct, setTaxPct] = useState("8.25");
+  const [clock, setClock] = useState(() => Date.now());   // ticks every few minutes so "checked 7 hours ago" becomes "check again" without a click
+  const [amzNote, setAmzNote] = useState("");
+  const [typed, setTyped] = useState<Record<string, string>>({}); const [confirmMsg, setConfirmMsg] = useState<Record<string, string>>({});
+  const monthKey = `discover:credits:${new Date().toISOString().slice(0, 7)}`;
+  const saveKey = `discover:savedcr:${new Date().toISOString().slice(0, 7)}`;
+  const callKey = `discover:ebaycalls:${today()}`;
+  const addCredits = (n: number) => { const v = num(get(monthKey), 0) + n; put(monthKey, String(v)); setCredits(v); };
+  const addCalls = (n: number) => { const v = num(get(callKey), 0) + n; put(callKey, String(v)); setEbayCalls(v); };
+
+  useEffect(() => {
+    setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
+    setExclude(get("discover:exclude") ?? "");
+    setZip(get("discover:zip") ?? "77498"); setMaxDays(get("discover:maxDays") ?? "3"); setTaxPct(readBuyTax());
+    try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
+    try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
+    setCredits(num(get(monthKey), 0)); setEbayCalls(num(get(callKey), 0)); setSaveCr(num(get(saveKey), 0));
+    try { const l = JSON.parse(get("discover:learn") ?? "null"); if (l?.leaf) { learnRef.current = l; setLearn(l); } } catch { /* ignore */ }
+    fetch("/api/discover/status").then((r) => (r.ok ? r.json() : null)).then((j) => j && setStatus(j)).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => { const t = setInterval(() => setClock(Date.now()), 5 * 60_000); return () => clearInterval(t); }, []);
+
+  // keep the list between visits (Amazon results only: anything saved by an older version from another store is dropped).
+  const loaded = useRef(false);
+  useEffect(() => {
+    try {
+      const j = JSON.parse(get("discover:state") ?? "null");
+      if (j) {
+        setPool(j.pool ?? []); setDone(new Set(j.done ?? [])); setDropped(j.dropped ?? []); setFunnels((j.funnels ?? []).filter((f: { source?: string }) => f.source === "eBay best sellers"));
+        setResults((j.results ?? []).filter((x: Matched) => !x.match?.src || x.match.src === "amazon"));
+      }
+    } catch { /* ignore */ }
+    loaded.current = true;
+  }, []);
+  useEffect(() => {
+    if (!loaded.current) return;
+    put("discover:state", JSON.stringify({ pool: pool.slice(0, 120), done: [...done].slice(-400), results: results.slice(0, 50), dropped: dropped.slice(-80), funnels: funnels.slice(0, 4) }));
+  }, [pool, done, results, dropped, funnels]);
+  useEffect(() => { if (loaded.current) put("discover:prefs", JSON.stringify({ dismissed: dismissed.slice(-500), saved: saved.slice(-200) })); }, [dismissed, saved]);
+
+  const days = Math.max(0, Math.min(14, Math.round(num(maxDays, 3))));
+  const money: Money = { ship: num(ship), fee: num(get("calc:fee"), 14.61), tax: num(get("calc:tax"), 10), extra: num(taxPct, 8.25), minProfit: num(minProfit, 15), maxCost: num(maxCost, 60), maxDays: days };
+  const excluded = exclude.toLowerCase().split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+  const isExcluded = (title: string) => excluded.some((x) => title.toLowerCase().includes(x));
+  // the most you could pay and still make your minimum profit at the price eBay buyers are paying
+  const afford = (c: Cluster) => { const k = (money.fee / 100) * (1 + money.tax / 100); return (c.prices.p25 * (1 - k) - money.ship - money.minProfit) / (1 + money.extra / 100); };
+  // Fees, the label and your minimum profit are mostly fixed costs, so on a cheap item they eat nearly everything. The low end of the eBay price range
+  // is the price where a cost of 55% of it still leaves your minimum profit; the high end is four times your cost cap.
+  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(20, Math.ceil((money.minProfit + money.ship) / (1 - k - 0.55) / 5) * 5), hi: Math.ceil(money.maxCost * 4) }; })();
+  const leadValue = (c: Cluster) => (c.demand.perMonth / (c.sellers + 1)) * Math.min(1, Math.max(0, afford(c)) / (money.maxCost * 0.8)) * 1.3;
+  const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
+
+  async function post(url: string, body: unknown) {
+    const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+    return j;
+  }
+  const needShip = () => { if (money.ship <= 0) { setError("Enter your shipping label cost first (it's needed to work out profit)."); return true; } return false; };
+  const saveInputs = () => { put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost); put("discover:zip", zip); put("discover:maxDays", maxDays); };
+
+  // ---------- eBay best sellers -> Amazon by UPC (uses Bright Data credits) ----------
+  /** Look up the next batch of eBay leads on Amazon BY UPC, work out the profit, and add the good ones to the list. */
+  async function sourceNext(candidates: Cluster[], doneNow: Set<string>): Promise<number> {
+    const drop: { label: string; why: string }[] = [];
+    const lead: Cluster[] = []; let learnNow = learnRef.current; let skippedFree = 0;
+    for (const c of [...candidates].sort((a, b) => leadValue(b) - leadValue(a))) {
+      if (doneNow.has(c.id)) continue;
+      if (lead.length >= BATCH) break;
+      if (c.demand.perMonth < 1 || c.demand.soldTotal < 3) { drop.push({ label: c.label, why: `Only ${c.demand.soldTotal} sold (about ${c.demand.perMonth.toFixed(1)} a month) in the listings checked: too slow.` }); doneNow.add(c.id); continue; }
+      if (isExcluded(c.label)) { drop.push({ label: c.label, why: "On your exclude list." }); doneNow.add(c.id); continue; }
+      const a = afford(c);
+      if (a < 10) { drop.push({ label: c.label, why: `eBay buyers pay about $${c.prices.p25.toFixed(0)}; after fees and shipping you'd need to buy it for under $${Math.max(0, a).toFixed(0)} to make $${money.minProfit}.` }); doneNow.add(c.id); continue; }
+      if (!normUpc(c.demand.gtin)) { drop.push({ label: c.label, why: "The eBay listings don't show a UPC, so there's no exact way to find it on Amazon. Skipped instead of guessing from the title." }); doneNow.add(c.id); continue; }
+      const sk = skipReason(learnNow, c, money.maxCost);   // what earlier dropped leads taught us: don't spend credits on leads that look like them
+      if (sk) { drop.push({ label: c.label, why: sk }); doneNow.add(c.id); skippedFree++; continue; }
+      lead.push(c);
+    }
+    let matched: Matched[] = [];
+    if (lead.length) {
+      setBusy(`Looking up ${lead.length} UPCs on Amazon (about ${lead.length} to ${lead.length * 2} Bright Data credits)…`);
+      const src = await post("/api/discover/source", { clusters: lead.map((c) => ({ id: c.id, label: c.label, path: c.path, tokens: c.tokens, model: c.model, gtin: c.demand.gtin })) });
+      const rs = src.results as { id: string; match: Match | null; why: string | null }[];
+      if (typeof src.credits === "number") addCredits(src.credits);
+      const dl = src.delivery as { read: number; of: number; fields: Record<string, string>[] } | undefined;
+      if (dl && dl.of > 0) {
+        const names = [...new Set(dl.fields.flatMap((f) => Object.keys(f)))];
+        setAmzNote(dl.read > 0
+          ? `Amazon: ${dl.read} of ${dl.of} product pages gave an arrival date. It is for the scraper's location, not your ZIP, so those items still need you to confirm the date Amazon shows for ${zip}.`
+          : `Amazon: none of the ${dl.of} product pages gave a readable arrival date${names.length ? ` (delivery-related fields in the data: ${names.join(", ")})` : " (the data had no delivery-related fields)"}. Amazon items stay "not qualified yet" until you confirm the date Amazon shows for ${zip}.`);
+      }
+      for (const c of lead) {
+        const r = rs.find((x) => x.id === c.id);
+        // learn from every lookup: did eBay's product exist on Amazon at all? and how does Amazon's price compare to eBay's for exact matches?
+        const exact = r?.match && (r.match.how === "upc" || r.match.how === "upc-search") && r.match.price ? r.match.price / Math.max(1, c.prices.p25) : undefined;
+        learnNow = learnFrom(learnNow, c, !!r?.match, exact);
+        if (r?.match) matched.push({ c, match: r.match });
+        else drop.push({ label: c.label, why: r?.why ? `Not found on Amazon by UPC. Closest result rejected: ${r.why}` : "Amazon has no product with this UPC." });
+        doneNow.add(c.id);
+      }
+    }
+    const goodNow = matched.filter((x) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; }).length;
+    learnRef.current = learnNow; setLearn(learnNow); put("discover:learn", JSON.stringify(learnNow));
+    if (skippedFree) { const v = num(get(saveKey), 0) + skippedFree * 2; put(saveKey, String(v)); setSaveCr(v); }
+    setDone(new Set(doneNow));
+    setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.c.id === p.c.id)), ...matched].slice(-60));
+    setDropped((prev) => [...prev, ...drop].slice(-120));
+    return goodNow;
+  }
+
+  async function scanEbay() {
+    if (busy || needShip()) return;
+    setError(""); setOpen(""); saveInputs();
+    try {
+      setBusy("Picking new eBay categories, reading their listings and asking eBay for sold counts. About a minute…");
+      const s: Scan = await post("/api/discover/scan", { leaves: 24, seen, minPrice: range.lo, maxPrice: range.hi });
+      const nextSeen = [...new Set([...seen, ...s.leaves.map((l) => l.id)])].slice(-1500);
+      setSeen(nextSeen); put("discover:seen", JSON.stringify(nextSeen));
+      setLeaves(s.leaves); setDiag(s.diag);
+      const merged = [...pool, ...s.clusters].sort((a, b) => b.demand.perMonth / (b.sellers + 1) - a.demand.perMonth / (a.sellers + 1));
+      setPool(merged);
+      const withUpc = s.clusters.filter((c) => normUpc(c.demand.gtin)).length;
+      const doneNow = new Set(done); let found = good.length;
+      for (let i = 0; i < 2 && found < 3; i++) {
+        if (!merged.some((c) => !doneNow.has(c.id))) break;
+        found += await sourceNext(merged, doneNow);
+      }
+      setFunnels((p) => [{ at: Date.now(), source: "eBay best sellers", steps: [
+        { label: `eBay listings read in ${s.leaves.length} categories`, n: s.scanned }, { label: "Products (listings grouped)", n: s.products },
+        { label: "With a sold count from eBay", n: s.clusters.length }, { label: "…and a UPC on the eBay listing (needed for an exact Amazon match)", n: withUpc },
+      ] }, ...p].slice(0, 4));
+      addCalls(s.diag.asked + s.leaves.length + 4);
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(""); }
+  }
+
+  async function checkMore() {
+    if (busy || !waiting.length) return;
+    setError("");
+    try { await sourceNext(waiting, new Set(done)); } catch (e) { setError((e as Error).message); } finally { setBusy(""); }
+  }
+
+  const moneyKey = JSON.stringify(money);
+  const evaluated: Result[] = useMemo(() => {
+    const best = new Map<string, Result>();
+    for (const x of results) {
+      const o = evaluate(x.c, x.c.demand, x.match, money, clock);
+      const r: Result = "skip" in o ? { ...x, skip: o.skip } : { ...x, opp: o };
+      const k = x.match.asin; const old = best.get(k);
+      if (!old || (r.opp?.score ?? -1) > (old.opp?.score ?? -1)) best.set(k, r);   // the same product found twice: keep the better one
+    }
+    return [...best.values()];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [results, moneyKey, clock]);
+  const keyOf = (r: { match?: Match | null; c: Cluster }) => r.match?.asin ?? r.c.id;
+  const good = useMemo(() => evaluated.filter((r) => r.opp && r.opp.net >= money.minProfit).sort((a, b) => TIER_RANK[a.opp!.tier] - TIER_RANK[b.opp!.tier] || b.opp!.score - a.opp!.score),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [evaluated, moneyKey]);
+  // products that passed everything except your minimum profit: shows how close the market gets
+  const near = useMemo(() => evaluated.filter((r) => r.opp && r.opp.net < money.minProfit && r.opp.net > 0 && r.opp.tier !== "speculative").sort((a, b) => b.opp!.monthlyProfit - a.opp!.monthlyProfit).slice(0, 12),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [evaluated, moneyKey]);
+  const rejected = useMemo(() => evaluated.filter((r) => r.skip).map((r) => ({ label: r.c.label, why: r.skip! })),
+    [evaluated]);
+  const shown = useMemo(() => good.filter((r) => {
+    const o = r.opp!;
+    if (fTier === "verified" && o.tier !== "verified") return false;
+    if (fTier === "estimated" && o.tier === "speculative") return false;
+    if (dismissed.includes(keyOf(r))) return false;
+    if (isExcluded(r.c.label) || isExcluded(r.match.brand ?? "")) return false;
+    if (savedOnly && !saved.includes(keyOf(r))) return false;
+    if (fProfit && o.net < num(fProfit)) return false;
+    if (fRoi && o.roi * 100 < num(fRoi)) return false;
+    if (fUnits && r.c.demand.perMonth < num(fUnits)) return false;
+    if (fSellers && r.c.sellers > num(fSellers)) return false;
+    if (fRisk !== "any" && o.risk !== fRisk) return false;
+    return true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [good, fProfit, fRoi, fUnits, fSellers, fRisk, fTier, dismissed, saved, savedOnly, exclude]);
+  // the delivery rule splits the list: ready to buy, needs your confirmation, or can't reach you in time
+  const ready = shown.filter((r) => r.opp!.qual.q === "qualified");
+  const pending = shown.filter((r) => r.opp!.qual.q === "needs_check");
+  const cant = shown.filter((r) => r.opp!.qual.q === "unqualified");
+  const hiddenByTier = good.length - good.filter((r) => fTier === "verified" ? r.opp!.tier === "verified" : fTier === "estimated" ? r.opp!.tier !== "speculative" : true).length;
+
+  const inp = "rounded border border-zinc-300 px-2 py-1.5 text-sm bg-white";
+  const d = diag;
+  const last = funnels[0];
+
+  /** You read the arrival line off Amazon's page for your address and entered it: that is what turns "not qualified yet" into qualified. */
+  function confirmArrival(r: Result) {
+    const k = keyOf(r);
+    const dv = confirmDelivery((typed[k] ?? "").trim(), "Amazon");
+    if (!dv) { setConfirmMsg((p) => ({ ...p, [k]: "Couldn't read an arrival date from that. Paste the line Amazon shows (like \"Arrives Tue, Dec 23\") or type a date like Dec 23." })); return; }
+    setConfirmMsg((p) => ({ ...p, [k]: "" })); setTyped((p) => ({ ...p, [k]: "" }));
+    setResults((prev) => prev.map((p) => (p.match.asin === r.match.asin ? { ...p, match: { ...p.match, delivery: dv } } : p)));
+  }
+
+  const confirmBox = (r: Result) => {
+    const k = keyOf(r);
+    return (
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <input value={typed[k] ?? ""} onChange={(e) => setTyped((p) => ({ ...p, [k]: e.target.value }))} onKeyDown={(e) => { if (e.key === "Enter") confirmArrival(r); }}
+            placeholder={`Paste what Amazon shows for ${zip || "your ZIP"}, e.g. FREE delivery Tue, Dec 23`} className={`${inp} min-w-0 flex-1 text-xs`} />
+          <button onClick={() => confirmArrival(r)} className="rounded border border-zinc-300 px-2.5 py-1 text-xs">Confirm arrival</button>
+        </div>
+        {confirmMsg[k] && <p className="text-xs text-red-700">{confirmMsg[k]}</p>}
+      </div>
+    );
+  };
+
+  // one opportunity. The first box says whether delivery qualifies and how that is known; the rest is the profit and demand evidence.
+  const card = (r: Result) => {
+        const { c, match: m, opp: op } = r; const o = op!; const key = keyOf(r);
+        const upc = c.demand.gtin; const q = o.qual; const dv = o.delivery;
+        const tone = q.q === "qualified" ? "border-emerald-200 bg-emerald-50 text-emerald-900" : q.q === "needs_check" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-red-200 bg-red-50 text-red-900";
+        const head = q.q === "qualified" ? "✔ Ready to buy: delivery qualifies" : q.q === "needs_check" ? "◐ Not qualified yet" : "✖ Can't qualify";
+        return (
+          <div key={key} className="rounded-lg border border-zinc-200 bg-white p-3 space-y-2">
+            <div className={`rounded border px-2 py-1.5 text-xs ${tone}`}>
+              <p><b>{head}.</b> {q.why}</p>
+              {dv && <p className="mt-0.5 opacity-70">Source: {dv.source}. Checked {ago(dv.at)}.</p>}
+            </div>
+            <div className="flex gap-3">
+              <div className="flex shrink-0 gap-2">
+                {c.image && <figure className="text-center text-[10px] text-zinc-400">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={c.image} alt="eBay listing" className="h-20 w-20 rounded object-contain bg-zinc-50" />eBay</figure>}
+                {m.image && <figure className="text-center text-[10px] text-zinc-400">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={m.image} alt="Amazon item" className="h-20 w-20 rounded object-contain bg-zinc-50" />Amazon</figure>}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-medium text-zinc-900 truncate" title={c.label}>{c.label}</p>
+                  <span className="flex shrink-0 gap-1.5">
+                    <span className={`rounded px-2 py-0.5 text-xs ${TIER[o.tier].cls}`} title={o.tierWhy}>{TIER[o.tier].label}</span>
+                    <span className={`rounded px-2 py-0.5 text-xs ${BADGE[o.verdict]}`}>{o.verdict} · {o.score}</span>
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-500 truncate">{upc ? `UPC ${upc} · ` : ""}{m.brand ? `${m.brand} · ` : ""}{(c.path || c.catName).slice(0, 80)}</p>
+                <p className="text-xs text-zinc-600 truncate" title={m.title}>Amazon: {m.title}{m.bought ? ` · ${m.bought}` : ""}</p>
+                <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs sm:grid-cols-4">
+                  <span>Buy at Amazon <b>{usd(o.cost)}</b>{(dv?.shipCost ?? 0) > 0 ? <i className="text-zinc-400"> (incl. {usd(dv!.shipCost!)} delivery)</i> : null}{money.extra > 0 ? <i className="text-zinc-400"> + {money.extra}% tax = {usd(o.cost * (1 + money.extra / 100))}</i> : null}</span>
+                  <span>Sell for about <b>{usd(o.sell)}</b> <i className="text-zinc-400">(eBay, {c.prices.sold !== undefined ? "sold-price based" : "asking price"})</i></span>
+                  <span>Net profit <b className="text-emerald-700">{usd(o.net)}</b> <i className="text-zinc-400">(estimated)</i></span>
+                  <span>Margin {(o.margin * 100).toFixed(0)}% · ROI {(o.roi * 100).toFixed(0)}%</span>
+                  <span>Sold on eBay <b>{c.demand.soldTotal}</b> <i className="text-zinc-400">(eBay count, {c.demand.withSold} listing{c.demand.withSold === 1 ? "" : "s"})</i></span>
+                  <span>About {c.demand.perMonth.toFixed(1)} a month <i className="text-zinc-400">(at least)</i></span>
+                  <span>{c.sellers} seller{c.sellers === 1 ? "" : "s"}, {c.listings} listing{c.listings === 1 ? "" : "s"}</span>
+                  <span>≈ ${o.monthlyProfit.toFixed(0)} a month for you{o.daysPerSale ? `, a sale every ~${Math.round(o.daysPerSale)} days` : ""}</span>
+                </div>
+                {m.fetchedAt && <p className="mt-1 text-[11px] text-zinc-400">Amazon price read {ago(m.fetchedAt)}.</p>}
+              </div>
+            </div>
+            {o.flags.length > 0 && <ul className="text-xs space-y-0.5">{o.flags.map((f, i) => <li key={i} className={f.level === "warn" ? "text-amber-700" : "text-zinc-500"}>{f.level === "warn" ? "⚠ " : "• "}{f.text}</li>)}</ul>}
+            {(q.q !== "qualified" || dv?.status !== "verified") && confirmBox(r)}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <button onClick={() => setOpen(open === key ? "" : key)} className="underline text-zinc-700">{open === key ? "Hide research" : "Why this score / see the research"}</button>
+              <a href={m.url} target="_blank" rel="noreferrer" className="underline text-zinc-700">Amazon page</a>
+              <a href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(upc || c.amazonQuery)}&LH_Sold=1&LH_Complete=1&LH_ItemCondition=1000`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Sold on eBay</a>
+              <a href={`https://www.ebay.com/sh/research?marketplace=EBAY-US&keywords=${encodeURIComponent(c.amazonQuery || upc || "")}&dayRange=90&tabName=SOLD`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Product Research (90 days)</a>
+              <button onClick={() => onImport(m.url)} className="rounded bg-zinc-900 px-2.5 py-1 text-white">Import this</button>
+              <button onClick={() => setSaved((p) => (p.includes(key) ? p.filter((x) => x !== key) : [...p, key]))} className="underline text-zinc-700">{saved.includes(key) ? "★ Saved" : "☆ Save"}</button>
+              <button onClick={() => setDismissed((p) => [...p, key])} className="underline text-zinc-500">Not interested</button>
+              {m.brand && <button onClick={() => { const b = m.brand.toLowerCase(); if (!excluded.includes(b)) { const next = exclude ? `${exclude}, ${b}` : b; setExclude(next); put("discover:exclude", next); } setDismissed((p) => [...p, key]); }} className="underline text-zinc-500">Never show {m.brand}</button>}
+            </div>
+            {open === key && (
+              <div className="rounded bg-zinc-50 p-3 text-xs space-y-2 text-zinc-700">
+                <p><b>{TIER[o.tier].label}:</b> {o.tierWhy}</p>
+                <div><p className="font-medium">Why {o.score}</p><ul className="list-disc pl-4">{o.reasons.map((x, i) => <li key={i}>{x}</li>)}</ul></div>
+                <p>eBay prices for this UPC run {usd(c.prices.min)} to {usd(c.prices.max)}, median {usd(c.prices.median)}, cheaper quarter {usd(c.prices.p25)}{c.prices.sold !== undefined ? `, listings that sold are priced around ${usd(c.prices.sold)}` : ""}. Fees use your calculator numbers.</p>
+                <div><p className="font-medium">eBay listings of this product</p><ul className="space-y-0.5">{c.examples.map((e, i) => <li key={i}><a href={e.url} target="_blank" rel="noreferrer" className="underline">{e.title.slice(0, 80)}</a> · {usd(e.price)} · {e.seller}{e.sold !== undefined ? ` · ${e.sold} sold` : " · sold count hidden"}</li>)}</ul></div>
+                <p className="text-zinc-500">Sold counts are eBay&apos;s lifetime number for each listing; the monthly rate divides by how long the listing has existed. They are a floor because only some listings were checked. eBay doesn&apos;t give 30/60/90-day sales to apps, so confirm with Product Research before you buy.</p>
+              </div>
+            )}
+          </div>
+        );
+  };
+
+  const nDropped = dropped.length + rejected.length;
+  return (
+    <div className="space-y-4">
+      {/* 1. everything you need to start: three numbers and one button */}
+      <div className="rounded-lg border border-zinc-200 bg-white p-3 space-y-3">
+        <div className="grid grid-cols-3 gap-3 text-xs text-zinc-600">
+          <label>Shipping label $<input inputMode="decimal" value={ship} onChange={(e) => { setShip(e.target.value); put("calc:lastShip", e.target.value); }} className={`${inp} w-full mt-1`} placeholder="7.53" /></label>
+          <label>Min profit $<input inputMode="decimal" value={minProfit} onChange={(e) => setMinProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+          <label>Max cost to buy $<input inputMode="decimal" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <button onClick={scanEbay} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : "Find Amazon deals"}</button>
+          {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check {Math.min(BATCH, waiting.length)} more on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
+        </div>
+        <p className="text-xs text-zinc-500">{busy || "Finds products that sell on eBay, then looks each one up on Amazon by UPC (never a title guess)."}</p>
+        {error && <p className="text-sm text-red-700">{error}</p>}
+        <details className="text-xs text-zinc-600">
+          <summary className="cursor-pointer text-zinc-500">Settings</summary>
+          <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label>Never show (brands or words)<input value={exclude} onChange={(e) => setExclude(e.target.value)} className={`${inp} w-full mt-1`} placeholder="apple, nike" /></label>
+            <label>Your ZIP<input inputMode="numeric" maxLength={5} value={zip} onChange={(e) => { setZip(e.target.value); put("discover:zip", e.target.value); }} className={`${inp} w-full mt-1`} placeholder="77498" /></label>
+            <label title="The latest you can have it in hand. Anything that can't be shown to arrive in time is marked not qualified.">Must arrive within (days)<input inputMode="numeric" value={maxDays} onChange={(e) => { setMaxDays(e.target.value); put("discover:maxDays", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
+            <label title="Texas sales tax in Sugar Land is 8.25%. Set 0 if you buy tax-exempt. Shared with the Calculator.">Sales tax + extras on cost %<input inputMode="decimal" value={taxPct} onChange={(e) => { setTaxPct(e.target.value); put("calc:extra", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
+          </div>
+          <p className="mt-2 text-zinc-500">Delivery rule: an item is only &quot;ready to buy&quot; when it can reach you within {days} day{days === 1 ? "" : "s"} <i>and you confirmed it</i>. Amazon&apos;s data shows the arrival date for the scraper&apos;s location, not yours, so open the Amazon page, read the date for {zip || "your ZIP"} and paste it into the box on the card.</p>
+          <p className="mt-1 text-zinc-500">Amazon (Bright Data): {status === null ? "…" : status.brightdata ? <b className="text-emerald-700">connected</b> : <b className="text-red-700">not connected</b>}, about {credits} of 5,000 free credits used this month{saveCr ? `, ${saveCr} saved by skipping doomed leads` : ""}. eBay lookups today: about {ebayCalls} of 5,000.</p>
+        </details>
+      </div>
+
+      {/* 2. what the last scan did, in one line, with the detail folded away */}
+      {last && (
+        <details className="rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-600">
+          <summary className="cursor-pointer">Last scan ({ago(last.at)}): {last.steps[0]?.n.toLocaleString()} eBay listings → {last.steps[last.steps.length - 1]?.n} with a UPC → <b>{good.length}</b> profitable on Amazon</summary>
+          <ol className="mt-2 space-y-0.5">{last.steps.map((s, i) => <li key={i} className="flex gap-2"><b className="w-12 shrink-0 text-right tabular-nums text-zinc-900">{s.n}</b><span>{s.label}</span></li>)}</ol>
+          {amzNote && <p className="mt-2">{amzNote}</p>}
+          {d && (
+            <p className={`mt-2 ${d.withSold === 0 ? "text-red-800" : ""}`}>eBay scan: read {leaves.length} categories ({leaves.slice(0, 10).map((l) => l.name).join(", ")}{leaves.length > 10 ? "…" : ""}). Asked eBay for the sold count of {d.asked} listings: <b>{d.withSold} came back with a number</b>.
+              {d.withSold === 0 ? ` eBay isn't giving sold counts${d.firstError ? ` (eBay said: ${d.firstError})` : ""}.` : ""}{d.rootsFailed.length > 0 ? ` Couldn't read these eBay departments: ${d.rootsFailed.join(", ")}.` : ""}</p>
+          )}
+        </details>
+      )}
+
+      {/* 3. results first; filters are folded away */}
+      {good.length > 0 && (
+        <details className="rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-600">
+          <summary className="cursor-pointer">Filters{fProfit || fRoi || fUnits || fSellers || fRisk !== "any" || savedOnly || fTier !== "estimated" ? " (on)" : ""}</summary>
+          <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-7">
+            <label>Show<select value={fTier} onChange={(e) => setFTier(e.target.value as typeof fTier)} className={`${inp} w-full mt-1`}><option value="verified">Verified only</option><option value="estimated">Verified + estimated</option><option value="all">Everything (incl. guesses)</option></select></label>
+            <label>Net profit at least $<input inputMode="decimal" value={fProfit} onChange={(e) => setFProfit(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+            <label>ROI at least %<input inputMode="decimal" value={fRoi} onChange={(e) => setFRoi(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+            <label>Sales a month at least<input inputMode="decimal" value={fUnits} onChange={(e) => setFUnits(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+            <label>Sellers at most<input inputMode="numeric" value={fSellers} onChange={(e) => setFSellers(e.target.value)} className={`${inp} w-full mt-1`} /></label>
+            <label>Risk<select value={fRisk} onChange={(e) => setFRisk(e.target.value)} className={`${inp} w-full mt-1`}><option value="any">Any</option><option>Low</option><option>Medium</option><option>High</option></select></label>
+            <label className="flex items-end gap-2 pb-1"><input type="checkbox" checked={savedOnly} onChange={(e) => setSavedOnly(e.target.checked)} />Saved only ({saved.length})</label>
+          </div>
+        </details>
+      )}
+
+      {ready.length > 0 && <p className="text-sm font-semibold text-zinc-900">Ready to buy ({ready.length}) <span className="font-normal text-zinc-500">arrival confirmed within {days} day{days === 1 ? "" : "s"}</span></p>}
+      {ready.map(card)}
+      {pending.length > 0 && <p className="text-sm font-semibold text-zinc-900">Profitable, confirm delivery ({pending.length}) <span className="font-normal text-zinc-500">open the Amazon page, read the arrival date for {zip || "your ZIP"} and paste it in the box</span></p>}
+      {pending.map(card)}
+      {cant.length > 0 && (
+        <details className="rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-600"><summary className="cursor-pointer">Too slow: profitable on paper, but won&apos;t reach you in {days} day{days === 1 ? "" : "s"} ({cant.length})</summary>
+          <ul className="mt-2 space-y-3">{cant.map((r) => {
+            const o = r.opp!;
+            return (
+              <li key={keyOf(r)} className="space-y-1">
+                <p><b className="text-zinc-800">{r.c.label.slice(0, 70)}</b>: buy {usd(o.cost)} at Amazon, net {usd(o.net)} if it could reach you in time. <span className="text-red-800">{o.qual.why}</span> <a href={r.match.url} target="_blank" rel="noreferrer" className="underline">Amazon page</a></p>
+                {confirmBox(r)}
+              </li>
+            );
+          })}</ul></details>
+      )}
+
+      {!busy && last && good.length === 0 && (
+        <p className="text-sm text-zinc-600">Nothing cleared your ${money.minProfit} minimum this time{near.length ? ", but the closest misses are below" : ""}. Press Find Amazon deals again for the next batch.</p>
+      )}
+      {good.length > 0 && shown.length === 0 && <p className="text-sm text-zinc-600">Your filters hide all {good.length} results{hiddenByTier > 0 ? ` (${hiddenByTier} are guesses; choose "Everything" in Filters to see them)` : ""}.</p>}
+      {shown.length > 0 && hiddenByTier > 0 && <p className="text-xs text-zinc-500">{hiddenByTier} more are guesses (title or model match only) and are hidden. Choose &quot;Everything&quot; in Filters to see them.</p>}
+
+      {near.length > 0 && (
+        <details className="text-xs text-zinc-600"><summary className="cursor-pointer">Closest misses: real products under your ${money.minProfit} minimum ({near.length})</summary>
+          <ul className="mt-2 space-y-1">{near.map((r) => <li key={keyOf(r)}>{r.c.label.slice(0, 70)}: buy {usd(r.opp!.cost)}, sell about {usd(r.opp!.sell)}, <b>net {usd(r.opp!.net)}</b>, about {r.c.demand.perMonth.toFixed(1)} sales a month, ≈ ${r.opp!.monthlyProfit.toFixed(0)}/month for you. <a href={r.match.url} target="_blank" rel="noreferrer" className="underline">Amazon</a></li>)}</ul>
+          <p className="mt-1 text-zinc-500">If several of these sell often, a lower minimum profit may earn you more per month. Your call.</p></details>
+      )}
+
+      {nDropped > 0 && (
+        <details className="text-xs text-zinc-500"><summary className="cursor-pointer">Looked at but dropped ({nDropped})</summary>
+          <button className="mb-1 mt-1 underline" onClick={() => { const e = emptyLearn(); learnRef.current = e; setLearn(e); put("discover:learn", JSON.stringify(e)); }}>Forget what the scan has learned ({Object.keys(learn.leaf).length} categories, {Object.keys(learn.tok).length} words)</button>
+          <ul className="mt-2 space-y-1">{[...rejected, ...dropped].map((x, i) => <li key={i}>{x.label.slice(0, 80)}: {x.why}</li>)}</ul></details>
+      )}
+    </div>
+  );
+}
