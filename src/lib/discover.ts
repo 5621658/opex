@@ -153,11 +153,10 @@ export function netProfit(sell: number, cost: number, m: Money) {
 }
 
 // ---------- Amazon match ----------
-// A "source" is where you would buy the item: an Amazon page, a Best Buy sale item, or a deal you typed in. `asin` is the unique id (Best Buy ones start with "bb", typed ones with "m").
+// A "source" is where you would buy the item: an Amazon page. `asin` is its unique id.
 export type AmzCand = {
   asin: string; url: string; title: string; brand: string; image: string | null; price?: number; gtin: string; model?: string; available?: boolean; bought?: string; cats?: string;
-  src?: "amazon" | "bestbuy" | "manual"; regular?: number; fetchedAt?: number; qUpc?: string;
-  store?: string;           // display name of where you'd buy it (manual checks: "TikTok Shop", "Target"…)
+  src?: "amazon"; regular?: number; fetchedAt?: number; qUpc?: string;
   delivery?: Delivery;      // how and when it gets to you, and how that is known (see delivery.ts)
 };
 // upc = the source page itself lists the same UPC; upc-search = found by searching that UPC but the page doesn't print it; model/title = guesses
@@ -251,7 +250,7 @@ const clamp = (x: number, a = 0, b = 1) => Math.min(b, Math.max(a, x));
  */
 const HOUR = 3600_000;
 export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: string; path?: string }, d: Demand, m: Match | undefined, money: Money, now = Date.now()): Opportunity | { skip: string } {
-  const where = m?.store ?? (m?.src === "bestbuy" ? "Best Buy" : "Amazon");
+  const where = "Amazon";
   if (!m || m.price === undefined) return { skip: m ? `${where} shows no price for the matching product.` : "No matching product found." };
   // saved results are re-checked with the current rules, so a match found by an older version can't stay on the list
   const bad = rejectReason({ label: c.label ?? "", path: c.path }, m); if (bad) return { skip: bad };
@@ -300,8 +299,7 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   const clash = c.label ? conflicts(`${c.label} ${c.path ?? ""}`, m.title) : [];
   if (clash.length && m.how !== "upc" && m.how !== "upc-search") { score = Math.min(score, 45); for (const x of clash) flags.push({ level: "warn", text: x }); }
   if (m.available === undefined) flags.push({ level: "info", text: `Couldn't confirm ${where} has it in stock.` });
-  if (m.src === "manual") flags.push({ level: "info", text: "You entered the price and UPC yourself, so Opex can't check them against the store's page. Make sure the UPC on the box matches." });
-  if (m.src !== "bestbuy" && dl && dl.status !== "blocked" && dl.shipCost === undefined) flags.push({ level: "info", text: "The delivery charge wasn't stated, so it's counted as free. If the store charges for delivery, your profit is lower." });
+  if (dl && dl.status !== "blocked" && dl.shipCost === undefined) flags.push({ level: "info", text: "The delivery charge wasn't stated, so it's counted as free. If the store charges for delivery, your profit is lower." });
   if (m.how === "upc-search") flags.push({ level: "info", text: "Found by searching the UPC, but the Amazon page doesn't print that UPC. Glance at the page to confirm it's the same product." });
   if (m.how === "model") flags.push({ level: "info", text: "Amazon match is by model number, not UPC." });
   if (/\b(renewed|refurbished|used|open box)\b/i.test(m.title)) { score -= 20; flags.push({ level: "warn", text: "Amazon item looks renewed or used. eBay listing is for new." }); }
@@ -325,7 +323,6 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
     if (d.withSold < 2 || d.soldTotal < 3) gaps.push(`sales were seen on only ${d.withSold} listing${d.withSold === 1 ? "" : "s"} (${d.soldTotal} sold)`);
     if (m.available !== true) gaps.push("stock isn't confirmed");
     if (ageH > 24) gaps.push("the price is more than a day old");
-    if (m.src === "manual") gaps.push("the UPC was typed in by you, not read from the store's page");
     if (qual.q !== "qualified") gaps.push(qual.q === "unqualified" ? "it can't reach you within your limit" : "delivery to you isn't confirmed");
     tier = gaps.length ? "estimated" : "verified";
     tierWhy = gaps.length ? `Exact UPC match, but ${gaps.join("; ")}.` : "Exact UPC match, sales seen on several listings, in stock, price fresh, delivery to you confirmed.";

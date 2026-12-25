@@ -2,11 +2,11 @@
 // Pure logic, no network calls. Every Delivery says where its information came from and when it was checked.
 
 export type Delivery = {
-  // verified  = an official per-product, per-location source said so (Best Buy store stock near your ZIP)
+  // verified  = an official per-product, per-location source said so (no source does this now; kept so the rules stay the same if one is added)
   // confirmed = you read the date off the store's own page or checkout for your address and entered it
   // reported  = the store's page said so, but for the scraper's location, not yours
   // none      = nothing usable (no data, or a lookup failed)
-  // blocked   = shown not to work (no store near you has it, or the store says it can't be picked up)
+  // blocked   = shown not to work
   status: "verified" | "confirmed" | "reported" | "none" | "blocked";
   method: "pickup" | "ship";
   days?: number;          // whole days from today until you have it (0 = today)
@@ -153,29 +153,3 @@ export function deliveryFactor(d: Delivery | undefined): number {
   const trust = d.status === "verified" ? 1 : d.status === "confirmed" ? 0.97 : 0.85;
   return speed * trust;
 }
-
-// ---------- Best Buy store pickup ----------
-export type BbStore = { id: string; name: string; city: string; distance: number; lowStock: boolean; minPickupHours?: number };
-export type PickupLookup = { ispu: boolean; stores: BbStore[] };
-
-/**
- * Turn Best Buy's "stores that have this SKU in stock near this ZIP" into a Delivery. Nothing is assumed: no store near you with stock means blocked.
- * (Best Buy's free API gives no delivery dates for shipping, so pickup is the only thing it can prove.)
- */
-export function pickupDelivery(res: PickupLookup, zip: string, maxMiles: number, now = Date.now(), tz = TZ): Delivery {
-  const base = { method: "pickup" as const, source: `Best Buy store inventory near ${zip}`, at: now, shipCost: 0 };
-  const sorted = [...res.stores].sort((a, b) => a.distance - b.distance);
-  if (!sorted.length) return { ...base, status: "blocked", text: `No Best Buy store near ${zip} shows this in stock for pickup.` };
-  if (!res.ispu) return { ...base, status: "blocked", text: "Best Buy says this item isn't eligible for store pickup." };
-  const near = sorted.filter((s) => s.distance <= maxMiles);
-  if (!near.length) return { ...base, status: "blocked", text: `The closest Best Buy with it in stock is ${sorted[0].name} (${sorted[0].distance.toFixed(0)} miles away), beyond your ${maxMiles}-mile limit.` };
-  const s = near[0]; const h = s.minPickupHours;
-  const days = h === undefined ? 1 : diffDays(localDay(now, tz), localDay(now + Math.max(0, h) * 3600_000, tz));
-  const ready = h === undefined ? "ready time not stated" : h <= 1 ? "ready in about an hour" : h < 48 ? `ready in about ${Math.round(h)} hours` : `ready in about ${Math.ceil(h / 24)} days`;
-  return {
-    ...base, status: "verified", days, place: `Best Buy ${s.name}`, miles: s.distance, lowStock: s.lowStock,
-    text: `Pickup at Best Buy ${s.name}, ${s.distance.toFixed(1)} miles away, ${ready}${s.lowStock ? ", low stock" : ""}. ${near.length} store${near.length === 1 ? "" : "s"} within ${maxMiles} miles ${near.length === 1 ? "has" : "have"} it.`,
-  };
-}
-/** The store lookup itself failed: that is "not checked", never "not available". */
-export const pickupFailed = (msg: string, zip: string, now = Date.now()): Delivery => ({ status: "none", method: "pickup", text: `Couldn't check Best Buy store stock near ${zip}: ${msg.slice(0, 120)}`, source: "Best Buy store inventory", at: now });

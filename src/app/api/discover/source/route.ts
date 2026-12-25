@@ -3,8 +3,7 @@ import { requireAuth } from "@/lib/session";
 import { discoverAmazonByUpc, ImportError } from "@/lib/amazon";
 import { toCands } from "@/lib/amzcand";
 import { deliveryFields } from "@/lib/delivery";
-import { normUpc } from "@/lib/bestbuy";
-import { bestMatch, matchByUpc, type AmzCand, type Match } from "@/lib/discover";
+import { bestMatch, matchByUpc, normUpc, type AmzCand, type Match } from "@/lib/discover";
 
 export const maxDuration = 300;
 // Lenient on purpose: titles contain long part numbers and odd text, so values are trimmed to size instead of rejecting the whole request.
