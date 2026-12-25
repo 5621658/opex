@@ -105,14 +105,14 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   const afford = (c: Cluster) => { const k = (money.fee / 100) * (1 + money.tax / 100); return (c.prices.p25 * (1 - k) - money.ship - money.minProfit) / (1 + money.extra / 100); };
   // Fees, the label and your minimum profit are mostly fixed costs, so on a cheap item they eat nearly everything. The low end of the eBay price range
   // is the price where a cost of 55% of it still leaves your minimum profit; the high end is four times your cost cap.
-  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(20, Math.ceil((money.minProfit + money.ship) / (1 - k - 0.55) / 5) * 5), hi: Math.ceil(money.maxCost * 4) }; })();
+  const range = (() => { const k = (money.fee / 100) * (1 + money.tax / 100); return { lo: Math.max(20, Math.ceil((money.minProfit + money.ship) / (1 - k - 0.55) / 5) * 5), hi: Math.ceil(money.maxCost * 2.5) }; })();
   const leadValue = (c: Cluster) => (c.demand.perMonth / (c.sellers + 1)) * Math.min(1, Math.max(0, afford(c)) / (money.maxCost * 0.8)) * 1.3;
   const waiting = useMemo(() => pool.filter((c) => !done.has(c.id)), [pool, done]);
 
   async function post(url: string, body: unknown) {
     const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+    if (!r.ok) throw Object.assign(new Error(j.error || `Request failed (${r.status})`), { code: j.code as string | undefined });
     return j;
   }
   const needShip = () => { if (money.ship <= 0) { setError("Enter your shipping label cost first (it's needed to work out profit)."); return true; } return false; };
@@ -180,7 +180,17 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       for (let r = 1; r <= ROUNDS && found < WANT && !stopRef.current; r++) {
         rounds = r; tagRef.current = `Round ${r} of ${ROUNDS} (${found} found so far): `;
         setBusy(`${tagRef.current}picking new eBay categories, reading their listings and asking eBay for sold counts. About a minute…`);
-        const s: Scan = await post("/api/discover/scan", { leaves: 24, seen: seenNow, minPrice: range.lo, maxPrice: range.hi });
+        let s: Scan;
+        try { s = await post("/api/discover/scan", { leaves: 24, seen: seenNow, minPrice: range.lo, maxPrice: range.hi, budget: 200 }); }
+        catch (e) {
+          // eBay's daily call limit is used up: keep working with the products already found (that only uses Bright Data, not eBay)
+          if ((e as { code?: string }).code === "ebay_limit") {
+            setError((e as Error).message);
+            for (let i = 0; i < 2 && found < WANT && !stopRef.current && poolNow.some((c) => !doneNow.has(c.id)); i++) found += await sourceNext(poolNow, doneNow);
+            break;
+          }
+          throw e;
+        }
         seenNow = [...new Set([...seenNow, ...s.leaves.map((l) => l.id)])].slice(-1500);
         setSeen(seenNow); put("discover:seen", JSON.stringify(seenNow));
         setLeaves(s.leaves); setDiag(s.diag);
@@ -231,26 +241,29 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
     [evaluated, moneyKey]);
   const rejected = useMemo(() => evaluated.filter((r) => r.skip).map((r) => ({ label: r.c.label, why: r.skip! })),
     [evaluated]);
-  const shown = useMemo(() => good.filter((r) => {
+  /** The first filter that hides a result (or null). Used both to hide and to tell you which filter did it, so nothing disappears without a reason. */
+  const hideReason = (r: Result): string | null => {
     const o = r.opp!;
-    if (fTier === "verified" && o.tier !== "verified") return false;
-    if (fTier === "estimated" && o.tier === "speculative") return false;
-    if (dismissed.includes(keyOf(r))) return false;
-    if (isExcluded(r.c.label) || isExcluded(r.match.brand ?? "")) return false;
-    if (savedOnly && !saved.includes(keyOf(r))) return false;
-    if (fProfit && o.net < num(fProfit)) return false;
-    if (fRoi && o.roi * 100 < num(fRoi)) return false;
-    if (fUnits && r.c.demand.perMonth < num(fUnits)) return false;
-    if (fSellers && r.c.sellers > num(fSellers)) return false;
-    if (fRisk !== "any" && o.risk !== fRisk) return false;
-    return true;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [good, fProfit, fRoi, fUnits, fSellers, fRisk, fTier, dismissed, saved, savedOnly, exclude]);
+    if (fTier === "verified" && o.tier !== "verified") return "Filters: only verified matches";
+    if (fTier === "estimated" && o.tier === "speculative") return "Filters: guesses hidden";
+    if (dismissed.includes(keyOf(r))) return "You dismissed it earlier";
+    const ex = excluded.find((x) => r.c.label.toLowerCase().includes(x) || (r.match.brand ?? "").toLowerCase().includes(x));
+    if (ex) return `On your never-show list ("${ex}")`;
+    if (savedOnly && !saved.includes(keyOf(r))) return "Filters: saved only";
+    if (fProfit && o.net < num(fProfit)) return `Filters: profit under $${fProfit}`;
+    if (fRoi && o.roi * 100 < num(fRoi)) return `Filters: ROI under ${fRoi}%`;
+    if (fUnits && r.c.demand.perMonth < num(fUnits)) return `Filters: under ${fUnits} sold a month`;
+    if (fSellers && r.c.sellers > num(fSellers)) return `Filters: more than ${fSellers} sellers`;
+    if (fRisk !== "any" && o.risk !== fRisk) return `Filters: risk is not ${fRisk}`;
+    return null;
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const shown = useMemo(() => good.filter((r) => hideReason(r) === null), [good, fProfit, fRoi, fUnits, fSellers, fRisk, fTier, dismissed, saved, savedOnly, exclude]);
+  const hiddenList = good.filter((r) => hideReason(r) !== null).map((r) => ({ label: r.c.label, net: r.opp!.net, why: hideReason(r)! }));
   // the delivery rule splits the list: ready to buy, needs your confirmation, or can't reach you in time
   const ready = shown.filter((r) => r.opp!.qual.q === "qualified");
   const pending = shown.filter((r) => r.opp!.qual.q === "needs_check");
   const cant = shown.filter((r) => r.opp!.qual.q === "unqualified");
-  const hiddenByTier = good.length - good.filter((r) => fTier === "verified" ? r.opp!.tier === "verified" : fTier === "estimated" ? r.opp!.tier !== "speculative" : true).length;
 
   const inp = "rounded border border-zinc-300 px-2 py-1.5 text-sm bg-white";
   const d = diag;
@@ -423,8 +436,13 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       {!busy && last && good.length === 0 && (
         <p className="text-sm text-zinc-600">Nothing cleared your ${money.minProfit} minimum this time{near.length ? ", but the closest misses are below" : ""}. Press Find Amazon deals again for the next batch.</p>
       )}
-      {good.length > 0 && shown.length === 0 && <p className="text-sm text-zinc-600">Your filters hide all {good.length} results{hiddenByTier > 0 ? ` (${hiddenByTier} are guesses; choose "Everything" in Filters to see them)` : ""}.</p>}
-      {shown.length > 0 && hiddenByTier > 0 && <p className="text-xs text-zinc-500">{hiddenByTier} more are guesses (title or model match only) and are hidden. Choose &quot;Everything&quot; in Filters to see them.</p>}
+      {hiddenList.length > 0 && (
+        <div className="rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900 space-y-1">
+          <p className="font-medium">{shown.length === 0 ? `${hiddenList.length} profitable ${hiddenList.length === 1 ? "product is" : "products are"} hidden by your settings, not missing:` : `${hiddenList.length} more profitable ${hiddenList.length === 1 ? "product is" : "products are"} hidden by your settings:`}</p>
+          {hiddenList.map((h, i) => <p key={i}>• {h.label.slice(0, 70)} (about ${h.net.toFixed(0)} profit): <b>{h.why}</b></p>)}
+          <p>Open Settings or Filters and clear it to see {hiddenList.length === 1 ? "it" : "them"}.</p>
+        </div>
+      )}
 
       {near.length > 0 && (
         <details className="text-xs text-zinc-600"><summary className="cursor-pointer">Closest misses: real products under your ${money.minProfit} minimum ({near.length})</summary>

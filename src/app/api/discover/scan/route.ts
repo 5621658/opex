@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { requireAuth } from "@/lib/session";
-import { searchListings, soldInfoMany } from "@/lib/ebay";
+import { searchListings, soldInfoMany, EBAY_LIMIT_MSG } from "@/lib/ebay";
 import { clusterListings, demandFor, pickSamples, soldPriceOf } from "@/lib/discover";
 import { pickLeaves } from "@/lib/sweep";
 import { searchWords } from "@/lib/research";
@@ -23,13 +23,19 @@ export async function POST(req: Request) {
   if (!parsed.success) return Response.json({ error: "Invalid request: " + parsed.error.issues.slice(0, 2).map((i) => `${i.path.join(".")} ${i.message}`).join("; ") }, { status: 400 });
   const b = parsed.data;
   try {
-    const { picked, rootsOk, rootsFailed } = await pickLeaves(b.leaves, new Set(b.seen), Math.floor(b.minPrice), Math.ceil(b.maxPrice));
-    if (!picked.length) return Response.json({ error: rootsOk === 0 ? "Couldn't read eBay's category list. Check the eBay keys, then try again." : "No new categories with enough listings in that price range. Widen the price range." }, { status: 502 });
+    const { picked, rootsOk, rootsFailed, countErrors, firstCountError } = await pickLeaves(b.leaves, new Set(b.seen), Math.floor(b.minPrice), Math.ceil(b.maxPrice));
+    if (!picked.length) {
+      // say what really happened: eBay refusing calls is not the same as "no categories in your price range"
+      if (firstCountError?.startsWith("eBay's call limit")) return Response.json({ error: `${EBAY_LIMIT_MSG} Use "Check more on Amazon" for the products already found (it doesn't use eBay), or try again after the reset.`, code: "ebay_limit" }, { status: 429 });
+      if (countErrors > 0) return Response.json({ error: `eBay refused ${countErrors} category lookups: ${firstCountError}. Try again in a minute.`, code: "ebay_error" }, { status: 502 });
+      return Response.json({ error: rootsOk === 0 ? "Couldn't read eBay's category list. Check the eBay keys, then try again." : "No new categories with enough listings in that price range. Widen the price range.", code: "none" }, { status: 404 });
+    }
 
     const perLeaf = await Promise.all(picked.map(async (leaf) => {
       try { const r = await searchListings({ categoryId: leaf.id, minPrice: b.minPrice, maxPrice: b.maxPrice }); return { leaf, items: r.items, err: "" }; }
       catch (e) { return { leaf, items: [], err: (e as Error).message }; }
     }));
+    if (perLeaf.every((x) => x.err) && /call limit|too many requests|\(code (2001|10001)\)/i.test(perLeaf[0].err)) return Response.json({ error: `${EBAY_LIMIT_MSG} Use "Check more on Amazon" for the products already found, or try again after the reset.`, code: "ebay_limit" }, { status: 429 });
     const all = perLeaf.flatMap(({ leaf, items }) => clusterListings(items).map((c) => ({ ...c, id: `${leaf.id}-${c.id}`, catName: c.catName || leaf.name })));
     const leafPath = new Map(picked.map((p) => [p.id, p.path]));
     const picks = pickSamples(all, b.budget);
@@ -37,6 +43,7 @@ export async function POST(req: Request) {
     const infos = await soldInfoMany(ids, 10);
     const map = new Map(infos.map((i) => [i.itemId, i]));
     const firstError = infos.find((i) => !i.ok)?.error ?? null;
+    if (infos.length >= 10 && infos.every((i) => !i.ok) && /call limit|too many requests|\(code (2001|10001)\)/i.test(firstError ?? "")) return Response.json({ error: `${EBAY_LIMIT_MSG} Use "Check more on Amazon" for the products already found, or try again after the reset.`, code: "ebay_limit" }, { status: 429 });
 
     const clusters = all.map((c) => {
       const sampleInfo = (picks.get(c.id) ?? []).map((id) => map.get(id)!);

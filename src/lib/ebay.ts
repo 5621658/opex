@@ -380,7 +380,7 @@ export type SoldInfo = { itemId: string; ok: boolean; sold?: number; available?:
 export async function soldInfo(itemId: string): Promise<SoldInfo> {
   try {
     const res = await call(`/buy/browse/v1/item/${encodeURIComponent(itemId)}`, { token: await appToken(), lang: false });
-    if (res.status >= 400) return { itemId, ok: false, error: ebayMessage(res.json).slice(0, 120) };
+    if (res.status >= 400) return { itemId, ok: false, error: `${limitHit(res) ? "call limit exceeded: " : ""}${ebayMessage(res.json)}`.slice(0, 140) };
     const j = res.json;
     const est = (j.estimatedAvailabilities ?? [])[0] ?? {};
     // many sellers type the UPC into the item specifics ("UPC: 0123...") and never fill eBay's own GTIN field: read it from there too, only when it is a real 12 or 13 digit code
@@ -434,6 +434,14 @@ export async function leavesUnder(rootId: string): Promise<Leaf[]> {
 export async function listingCount(categoryId: string, minPrice: number, maxPrice: number): Promise<number> {
   const qs = new URLSearchParams({ limit: "1", category_ids: categoryId, filter: `conditions:{NEW},buyingOptions:{FIXED_PRICE},deliveryCountry:US,price:[${minPrice}..${maxPrice}],priceCurrency:USD` });
   const res = await call(`/buy/browse/v1/item_summary/search?${qs}`, { token: await appToken(), lang: false });
-  if (res.status >= 400) return 0;
+  if (res.status >= 400) throw new EbayError(limitHit(res) ? EBAY_LIMIT_MSG : `eBay category count: ${ebayMessage(res.json)}`, res.json, res.status);
   return Number(res.json.total ?? 0);
+}
+
+/** eBay answers 429 (or its own code 2001/10001) when the daily quota (about 5,000 calls, resets at midnight Pacific) or the per-second limit is used up. */
+export const EBAY_LIMIT_MSG = "eBay's call limit is used up (it allows about 5,000 calls a day and resets at midnight Pacific time).";
+export function limitHit(res: { status: number; json: any }): boolean {
+  if (res.status === 429) return true;
+  const e = res.json?.errors?.[0];
+  return e?.errorId === 2001 || e?.errorId === 10001 || /too many requests|call limit|exceeded the number of times/i.test(String(e?.message ?? e?.longMessage ?? ""));
 }

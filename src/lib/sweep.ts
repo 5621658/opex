@@ -23,18 +23,23 @@ async function pool<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>): Prom
 export type Picked = Leaf & { total: number };
 
 /** Pick `want` bottom-level categories you haven't scanned yet, spread across the top-level ones, that have enough listings in your price range to be worth a look. */
-export async function pickLeaves(want: number, seen: Set<string>, minPrice: number, maxPrice: number, minListings = 40): Promise<{ picked: Picked[]; rootsOk: number; rootsFailed: string[] }> {
+export async function pickLeaves(want: number, seen: Set<string>, minPrice: number, maxPrice: number, minListings = 150): Promise<{ picked: Picked[]; rootsOk: number; rootsFailed: string[]; countErrors: number; firstCountError: string | null }> {
   const failed: string[] = [];
   const trees = await Promise.all(ROOTS.map(async ([id, name]) => { try { return { name, leaves: await leavesUnder(id) }; } catch { failed.push(name); return { name, leaves: [] as Leaf[] }; } }));
   const queues = trees.map((t) => shuffle(t.leaves.filter((l) => !seen.has(l.id) && !UNSOURCEABLE.test(l.name) && !UNSOURCEABLE.test(l.path.split(" > ").slice(-2).join(" ")))));
   // round-robin across top-level categories so one big department doesn't dominate
   const order: Leaf[] = [];
   for (let i = 0; order.length < want * 4 && queues.some((q) => q.length > i); i++) for (const q of queues) if (q[i]) order.push(q[i]);
-  const picked: Picked[] = [];
-  for (let i = 0; i < order.length && picked.length < want; i += 8) {
+  // Busy categories first: a category with only a few dozen listings in your price range is usually a dead end (nothing sells), so require 150
+  // and only fall back to 40 if there aren't enough busy ones. Counts are remembered, so the fallback costs no extra eBay calls.
+  const counted: Picked[] = []; let countErrors = 0; let firstCountError: string | null = null; let limited = false;
+  const strong = () => counted.filter((c) => c.total >= minListings).length;
+  for (let i = 0; i < order.length && strong() < want && !limited; i += 8) {
     const batch = order.slice(i, i + 8);
-    const totals = await pool(batch, 8, (l) => listingCount(l.id, minPrice, maxPrice).catch(() => 0));
-    batch.forEach((l, k) => { if (totals[k] >= minListings && picked.length < want) picked.push({ ...l, total: totals[k] }); });
+    const totals = await pool(batch, 8, (l) => listingCount(l.id, minPrice, maxPrice).catch((e: Error) => { countErrors++; firstCountError ??= e.message; if (e.message.startsWith("eBay's call limit")) limited = true; return -1; }));
+    batch.forEach((l, k) => { const t = totals[k]; if (typeof t === "number" && t >= 40) counted.push({ ...l, total: t }); });
   }
-  return { picked, rootsOk: trees.filter((t) => t.leaves.length).length, rootsFailed: failed };
+  const strongList = counted.filter((c) => c.total >= minListings);
+  const picked = (strongList.length >= want ? strongList : [...strongList, ...counted.filter((c) => c.total < minListings).sort((a, b) => b.total - a.total)]).slice(0, want);
+  return { picked, rootsOk: trees.filter((t) => t.leaves.length).length, rootsFailed: failed, countErrors, firstCountError };
 }
