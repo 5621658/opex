@@ -47,6 +47,8 @@ export function groupFilter(rules: Node[]): Node {
 
 /** Starts the job. If the provider rejects one of the optional filters, that filter is dropped and the request is sent again (a rejected request costs nothing). */
 export async function startFind(o: FindInput): Promise<{ id: string; left: string[] }> {
+  // The filtered search is billed in real money even with free credits unused (seen on the live account: $0.75, 4,391 free credits untouched). Keep it off.
+  throw new FindError("The filtered search costs real money, so it is switched off.", "funds");
   let filters = buildFilter(o); const left: string[] = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const res = await call("/filter", { method: "POST", body: JSON.stringify({ dataset_id: dataset(), records_limit: o.limit, filter: groupFilter(filters) }) });
