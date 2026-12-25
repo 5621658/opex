@@ -36,11 +36,20 @@ export function buildFilter(o: FindInput, now = Date.now()): Leaf[] {
 }
 const REQUIRED = new Set(["upc", "final_price"]);
 
+type Node = Leaf | { operator: "and"; filters: Node[] };
+/** Bright Data takes at most 4 rules in any one group (and 3 levels of groups), so the rules are bundled in fours. */
+export function groupFilter(rules: Node[]): Node {
+  if (rules.length <= 4) return { operator: "and", filters: rules };
+  const groups: Node[] = [];
+  for (let i = 0; i < rules.length; i += 4) { const part = rules.slice(i, i + 4); groups.push(part.length === 1 ? part[0] : { operator: "and", filters: part }); }
+  return groupFilter(groups);
+}
+
 /** Starts the job. If the provider rejects one of the optional filters, that filter is dropped and the request is sent again (a rejected request costs nothing). */
 export async function startFind(o: FindInput): Promise<{ id: string; left: string[] }> {
   let filters = buildFilter(o); const left: string[] = [];
   for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await call("/filter", { method: "POST", body: JSON.stringify({ dataset_id: dataset(), records_limit: o.limit, filter: { operator: "and", filters } }) });
+    const res = await call("/filter", { method: "POST", body: JSON.stringify({ dataset_id: dataset(), records_limit: o.limit, filter: groupFilter(filters) }) });
     const text = await res.text();
     if (res.ok) {
       let id = ""; try { id = String(JSON.parse(text).snapshot_id ?? ""); } catch { /* handled below */ }
