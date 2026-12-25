@@ -1,7 +1,7 @@
 import { normUpc } from "./discover";
 
 /** One Amazon product from a Bright Data "Amazon products" dataset export (CSV, JSON or JSON lines), reduced to what Opex needs. */
-export type AzRow = { asin: string; upc: string; title: string; brand: string; price: number; image: string; url: string; bought: number; at: number; cat: string };
+export type AzRow = { asin: string; upc: string; title: string; brand: string; price: number; image: string; url: string; bought: number; at: number; cat: string; dept?: string };
 
 /** A small CSV reader that copes with quoted fields, doubled quotes and line breaks inside quotes (product descriptions have all three). */
 export function parseCsv(text: string): string[][] {
@@ -19,7 +19,7 @@ export function parseCsv(text: string): string[][] {
   return out;
 }
 
-const first = (o: Record<string, unknown>, keys: string[]) => { for (const k of keys) { const v = o[k]; if (v !== undefined && v !== null && String(v).trim() !== "" && String(v) !== "null") return v; } return undefined; };
+const first = (o: Record<string, unknown>, keys: string[]) => { for (const k of keys) { const v = typeof o[k] === "string" ? (o[k] as string).trim() : o[k]; if (v !== undefined && v !== null && v !== "" && v !== "null") return v; } return undefined; };
 const money = (v: unknown): number => { if (typeof v === "number") return v; const m = String(v ?? "").replace(/,/g, "").match(/\d+(\.\d+)?/); return m ? parseFloat(m[0]) : NaN; };
 
 /** "5K+ bought in past month" -> 5000; a plain number stays as it is. */
@@ -46,16 +46,18 @@ function toRow(o: Record<string, unknown>): { row?: AzRow; why?: string } {
   if (!Number.isFinite(price) || price <= 0) return { why: "no price" };
   const avail = String(first(o, ["is_available"]) ?? "true").toLowerCase() !== "false" && !/out of stock|unavailable|not available/i.test(String(first(o, ["availability"]) ?? ""));
   if (!avail) return { why: "not in stock" };
-  const at = Date.parse(String(first(o, ["timestamp"]) ?? "")); 
+  const at = Date.parse(String(first(o, ["timestamp"]) ?? ""));
+  // text is cut to the lengths the server accepts, so one very long title can't get a whole batch refused
   return { row: {
-    asin, upc: upcs[0], title, brand: String(first(o, ["brand", "manufacturer"]) ?? ""), price,
-    image: String(first(o, ["image_url", "image"]) ?? ""), url: String(first(o, ["url"]) ?? "") || `https://www.amazon.com/dp/${asin}`,
-    bought: boughtCount(first(o, ["bought_past_month", "bought_past_month_text"])), at: Number.isFinite(at) ? at : Date.now(), cat: catText(first(o, ["categories", "root_bs_category"])),
+    asin, upc: upcs[0], title: title.slice(0, 300), brand: String(first(o, ["brand", "manufacturer"]) ?? "").slice(0, 100), price,
+    image: String(first(o, ["image_url", "image"]) ?? "").slice(0, 500), url: `https://www.amazon.com/dp/${asin}`,
+    bought: boughtCount(first(o, ["bought_past_month", "bought_past_month_text"])), at: Number.isFinite(at) ? at : 0, cat: catText(first(o, ["categories", "root_bs_category"])).slice(0, 300), dept: String(first(o, ["department", "root_bs_category"]) ?? "").slice(0, 60),
   } };
 }
 
 /** Read a downloaded dataset file. Returns the usable products (best-selling first, one per UPC) and how many records were left out and why. */
-export function readAmazonFile(text: string): { rows: AzRow[]; total: number; skipped: Record<string, number> } {
+export const readAmazonFile = (text: string) => reduceRecords(text);
+export function reduceRecords(text: string): { rows: AzRow[]; total: number; skipped: Record<string, number> } {
   const t = text.replace(/^\uFEFF/, "").trim();
   let recs: Record<string, unknown>[] = [];
   if (t.startsWith("[")) recs = JSON.parse(t);

@@ -1,5 +1,5 @@
 import { pool, searchListings, soldInfoMany, type Listing, type SoldInfo } from "./ebay";
-import { demandFor, pickGtinSample, priceStats, rejectReason, soldPriceOf, tokens, type Demand, type Match } from "./discover";
+import { demandFor, packRatio, pickGtinSample, priceStats, rejectReason, soldPriceOf, tokens, type Demand, type Match } from "./discover";
 import type { AzRow } from "./azparse";
 
 export type AzInput = { rows: AzRow[]; ship: number; minProfit: number; fee: number; tax: number; extra: number; maxCost: number };
@@ -34,7 +34,7 @@ export async function checkAmazonRows(b: AzInput) {
     if (bad) { drop(r, bad, "Not the kind of goods you can resell (books, media...)"); return false; }
     return true;
   });
-  const steps: { label: string; n: number }[] = [{ label: "Amazon products from your file (UPC, in stock, not checked before)", n: b.rows.length }, { label: `Within your $${b.maxCost} limit and resellable goods`, n: usable.length }];
+  const steps: { label: string; n: number }[] = [{ label: "Amazon products checked (barcode, in stock, new to you)", n: b.rows.length }, { label: `Within your $${b.maxCost} limit and resellable goods`, n: usable.length }];
 
   const lookups = await pool(usable, 8, 130_000, async (r) => { ebayCalls++; try { return { r, res: await searchListings({ gtin: r.upc, minPrice: 1, maxPrice: 100000 }), err: "" }; } catch (e) { return { r, res: undefined, err: (e as Error).message.slice(0, 160) }; } });
   const done = lookups.filter((x): x is NonNullable<typeof x> => !!x);
@@ -43,7 +43,12 @@ export async function checkAmazonRows(b: AzInput) {
   steps.push({ label: "Brand-new listings of the same UPC found on eBay (US sellers)", n: onEbay.length });
   for (const x of done) if (x.res && x.res.items.length === 0 && !x.err) drop(x.r, "Nobody sells this UPC new on eBay right now, so there's no demand to show.", "Nobody sells this UPC new on eBay right now");
 
-  const gap = onEbay.map((x) => ({ ...x, items: x.res!.items, ps: priceStats(x.res!.items.map((l) => l.price + l.ship)), need: need(x.r.price) }));
+  // a "5 pack" listed under the single item's barcode would make the eBay price look 5 times too good: compare only listings of the same pack size
+  const samePack = onEbay.map((x) => ({ r: x.r, items: x.res!.items.filter((l) => packRatio(l.title, x.r.title) === 1) })).filter((x) => {
+    if (x.items.length) return true;
+    drop(x.r, "Every eBay listing under this UPC is a different pack size, so there's no fair price to compare.", "Only different pack sizes on eBay"); return false;
+  });
+  const gap = samePack.map((x) => ({ r: x.r, items: x.items, ps: priceStats(x.items.map((l) => l.price + l.ship)), need: need(x.r.price) }));
   const pass = gap.filter((g) => {
     if (g.ps.p25 >= g.need) return true;
     drop(g.r, `eBay buyers pay about ${money(g.ps.p25)} (cheaper quarter, ${g.items.length} listing${g.items.length === 1 ? "" : "s"}); to net ${money(b.minProfit)} after fees, shipping and ${b.extra}% sales tax you'd need ${money(g.need)}.`, "eBay's price is too low to leave your minimum profit");
@@ -61,13 +66,14 @@ export async function checkAmazonRows(b: AzInput) {
   for (const g of soldDown ? [] : pass) {
     const d = demandFor(pickGtinSample(g.items, 6), map);
     if (d.soldTotal < 1) { drop(g.r, d.withSold === 0 ? "eBay didn't return sold counts for this product's listings, so demand can't be shown." : `None of the ${d.withSold} listings checked shows a sale. Listed, but nobody is buying.`, "No sales visible on eBay"); continue; }
+    if (d.soldTotal < 3 || d.perMonth < 1) { drop(g.r, `Only ${d.soldTotal} sold (about ${d.perMonth.toFixed(1)} a month) in the listings checked: too slow.`, "Sells too slowly on eBay"); continue; }
     withSales++;
     results.push({
       c: clusterFor(g.items, map, d, g.r),
-      match: { asin: g.r.asin, url: g.r.url, title: g.r.title, brand: g.r.brand, image: g.r.image || null, price: g.r.price, gtin: g.r.upc, available: true, src: "amazon", fetchedAt: g.r.at, how: "upc", overlap: 1, cats: g.r.cat },
+      match: { asin: g.r.asin, url: g.r.url, title: g.r.title, brand: g.r.brand, image: g.r.image || null, price: g.r.price, gtin: g.r.upc, available: true, src: "amazon", fetchedAt: g.r.at || undefined, bought: g.r.bought ? `${g.r.bought}+ bought on Amazon last month` : undefined, how: "upc", overlap: 1, cats: g.r.cat },
     });
   }
-  steps.push({ label: "Sales visible on eBay for that exact product", n: withSales });
+  steps.push({ label: "Really selling on eBay (3+ sold, at least 1 a month)", n: withSales });
   return {
     results, dropped: dropped.slice(0, 150), checked: b.rows.filter((r) => !done.some((x) => x.err && x.r.upc === r.upc) && !(soldDown && pass.some((g) => g.r.upc === r.upc))).map((r) => r.upc),   // a lookup that failed is left for next time, never counted as checked
     funnel: { steps, reasons: [...reasons.entries()].sort((a, c) => c[1] - a[1]).map(([label, n]) => ({ label, n })), lookupErrors: failed + (soldDown ? pass.length : 0), firstError: firstErr ?? soldErr ?? null },

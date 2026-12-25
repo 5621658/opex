@@ -26,7 +26,7 @@ const ROUNDS = 3;                 // most rounds one click will run
 const WANT = 3;                   // ...and it stops early once this many profitable products are found
 const BATCH = 10;                 // eBay leads that get an Amazon UPC lookup at a time (about 1 to 2 Bright Data credits each)
 const DAY = 24 * 3600_000;
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });   // eBay counts its day in Pacific time
 const ago = (t: number) => { const m = Math.max(0, Math.round((Date.now() - t) / 60000)); return m < 2 ? "just now" : m < 90 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
 
 const BADGE = { Strong: "bg-emerald-100 text-emerald-800", Maybe: "bg-amber-100 text-amber-800", Weak: "bg-zinc-100 text-zinc-600", Skip: "bg-red-100 text-red-800" } as const;
@@ -37,7 +37,24 @@ const TIER = {
 } as const;
 const TIER_RANK = { verified: 0, estimated: 1, speculative: 2 } as const;
 
-export default function Discover({ onImport }: { onImport: (url: string) => void }) {
+// ---- the automatic Amazon-first finder ----
+const SIZES = [60, 120, 120];     // Amazon products bought per round (5 credits per 3 products): a small first slice, then bigger ones
+const CREDIT_CAP = 4700;          // stop here: Bright Data starts charging real money after 5,000 and doesn't stop by itself
+type HuntName = "sale" | "hot" | "steady";
+const HUNTS: HuntName[] = ["sale", "hot", "steady"];
+const HUNT_TEXT: Record<HuntName, string> = { sale: "marked down and selling", hot: "selling fastest", steady: "well reviewed" };
+const BEST = ["toys-and-games", "videogames", "hi", "electronics", "automotive", "beauty", "musical-instruments", "office-products", "sporting-goods", "pet-supplies", "kitchen", "hpc", "arts-crafts", "photo", "pc", "baby-products", "lawn-garden"];
+type Rate = Record<string, [number, number]>;   // name -> [products checked, profitable]
+const readJson = <T,>(k: string, d: T): T => { try { return JSON.parse(get(k) ?? "") as T; } catch { return d; } };
+/** Try every hunt on at least 60 products, then keep using whichever finds the most profit. */
+export const POLL = { ms: 5000 };   // how often to ask whether a search is ready
+export function pickHunt(r: Rate, tiredOf: Set<string>): HuntName {
+  const open = HUNTS.filter((h) => !tiredOf.has(h)); const list = open.length ? open : HUNTS;
+  const fresh = list.find((h) => (r[h]?.[0] ?? 0) < 60); if (fresh) return fresh;
+  return [...list].sort((a, b) => (r[b][1] + 0.5) / r[b][0] - (r[a][1] + 0.5) / r[a][0])[0];
+}
+
+export default function Discover({ onImport }: { onImport: (url: string, listAt?: number) => void }) {
   const [ship, setShip] = useState(""); const [minProfit, setMinProfit] = useState("15"); const [maxCost, setMaxCost] = useState("60");
   const [exclude, setExclude] = useState("");
   const [fProfit, setFProfit] = useState(""); const [fRoi, setFRoi] = useState(""); const [fUnits, setFUnits] = useState(""); const [fSellers, setFSellers] = useState(""); const [fRisk, setFRisk] = useState("any");
@@ -70,7 +87,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
   useEffect(() => {
     setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
     setExclude(get("discover:exclude") ?? "");
-    try { setAzSeen(new Set(JSON.parse(get("discover:azseen") ?? "[]"))); } catch { /* ignore */ }
+    setAzSeen(new Set(readJson<string[]>("discover:azseen", []))); setAzRows(readJson<AzRow[]>("discover:azrows", []));
     setZip(get("discover:zip") ?? "77498"); setMaxDays(get("discover:maxDays") ?? "3"); setTaxPct(readBuyTax());
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
     try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
@@ -228,25 +245,113 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       setAzNote(`Loaded ${r.rows.length} products with a UPC from ${r.total} records${why ? ` (left out: ${why})` : ""}. ${fresh.length} not checked yet, best sellers first. Prices come from the file, not live: confirm the price and your delivery date on Amazon before buying.`);
     } catch (err) { setError(`Couldn't read that file: ${(err as Error).message.slice(0, 120)}. Use the CSV or JSON download from the dataset page.`); }
   }
+  /** Check a batch of Amazon products on eBay by UPC, then read the winners' Amazon pages live. Returns how many are still profitable. */
+  async function checkRows(todo: AzRow[], seenNow: Set<string>): Promise<{ found: number; hits: string[] }> {
+    const j = await post("/api/discover/azlist", { rows: todo, ship: money.ship, minProfit: money.minProfit, fee: money.fee, tax: money.tax, extra: money.extra, maxCost: money.maxCost });
+    addCalls(j.calls?.ebay ?? todo.length);
+    (j.checked as string[]).forEach((u) => seenNow.add(u)); setAzSeen(new Set(seenNow)); put("discover:azseen", JSON.stringify([...seenNow].slice(-8000)));
+    setDropped((prev) => [...prev, ...(j.dropped as { label: string; why: string }[])].slice(-120));
+    setFunnels((p) => [{ at: Date.now(), source: "Amazon list", steps: j.funnel.steps }, ...p].slice(0, 4));
+    let matched = j.results as Matched[];
+    const pays = (x: Matched) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; };
+    const win = matched.filter(pays).filter((x) => !isExcluded(x.c.label));
+    if (win.length) {
+      setBusy(`${win.length} look${win.length === 1 ? "s" : ""} profitable: reading ${win.length === 1 ? "its" : "their"} Amazon page${win.length === 1 ? "" : "s"} live for today's price and stock…`);
+      try { const fresh = await liveRead(win.slice(0, 10)); matched = matched.map((x) => fresh.find((y) => y.match.asin === x.match.asin) ?? x); }
+      catch (e) { setError(`Couldn't re-check the winners on Amazon (${(e as Error).message}). Their price is from the search data, so open the page before buying.`); }
+    }
+    setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.match.asin === p.match.asin)), ...matched].slice(-60));
+    const hits = matched.filter(pays).map((x) => x.match.asin);
+    return { found: hits.length, hits };
+  }
+  /** Today's price, stock and arrival for these products, straight from their Amazon pages (1 credit each). */
+  async function liveRead(list: Matched[]): Promise<Matched[]> {
+    const j = await post("/api/discover/live", { asins: [...new Set(list.map((x) => x.match.asin))] }); addCredits(j.credits ?? 0);
+    const items = j.items as { asin: string; price?: number; available?: boolean; delivery?: Match["delivery"]; title: string }[];
+    return list.flatMap((x) => { const l = items.find((i) => i.asin === x.match.asin); if (!l) return []; 
+      return [{ ...x, match: { ...x.match, title: l.title || x.match.title, price: l.price, available: l.price === undefined ? false : l.available, delivery: x.match.delivery?.status === "confirmed" ? x.match.delivery : l.delivery, fetchedAt: j.at as number } }]; });
+  }
+  async function recheck(r: Result) {
+    if (busy) return; setError(""); setBusy("Reading the Amazon page live (1 credit)…");
+    try { const [n] = await liveRead([{ c: r.c, match: r.match }]); if (!n) throw new Error("Amazon's page couldn't be read just now"); setResults((prev) => prev.map((p) => (p.match.asin === n.match.asin ? n : p))); }
+    catch (e) { setError((e as Error).message); } finally { setBusy(""); }
+  }
+
+  /**
+   * The main button. Buys a small slice of Amazon products that already pass the basics (UPC, in stock, your price range, selling), checks each on eBay for free,
+   * and re-reads only the winners live. It learns which kind of search and which departments pay, and never pays for the same product twice.
+   */
+  async function findDeals() {
+    if (busy || needShip()) return;
+    setError(""); setOpen(""); saveInputs(); stopRef.current = false; setAzNote("");
+    const seenNow = new Set(azSeen); let rowsNow = azRows.filter((r) => !seenNow.has(r.upc)); let found = 0; let checked = 0; let spent = 0;
+    const hunts = readJson<Rate>("discover:hunts", {}); const depts = readJson<Rate>("discover:depts", {}); const tired = new Set<string>(); let best = false; let empties = 0;
+    const bump = (t: Rate, k: string, ok: boolean) => { if (!k) return; const [a, b] = t[k] ?? [0, 0]; t[k] = [a + 1, b + (ok ? 1 : 0)]; };
+    const keepRows = () => { setAzRows(rowsNow); put("discover:azrows", JSON.stringify(rowsNow.slice(0, 600))); };
+    const paid = (n: number) => { addCredits(n); spent += n; };
+    try {
+      for (let round = 1; round <= SIZES.length && found < WANT && !stopRef.current; round++) {
+        const tag = `Round ${round} of ${SIZES.length} (${found} found so far): `; let hunt: HuntName | "" = "";
+        if (rowsNow.length < 20) {   // products already paid for are used up first
+          const size = SIZES[round - 1]; const cost = best ? 50 : Math.ceil((size * 5) / 3); const used = num(get(monthKey), 0); const open = get("discover:azjob");
+          if (!open && used + cost > CREDIT_CAP) { setError(`Stopped at about ${used} of 5,000 credits, because Bright Data charges real money after that. Credits reset on the 1st.${rowsNow.length ? "" : " If Bright Data shows more left, correct the number in Settings."}`); if (!rowsNow.length) break; }
+          else if (best) {
+            const idx = num(get("discover:bestidx"), 0); const slug = BEST[idx % BEST.length]; put("discover:bestidx", String(idx + 1));
+            setBusy(`${tag}reading Amazon's best sellers in ${slug.replace(/-/g, " ")} (up to 50 credits, can take a few minutes)…`);
+            const j = await post("/api/discover/azfind", { limit: 50, minCost: 20, maxCost: money.maxCost, hunt: "hot", best: slug }); paid(j.records ?? 0);
+            rowsNow = [...rowsNow, ...(j.rows as AzRow[]).filter((r) => !seenNow.has(r.upc))]; keepRows();
+          } else {
+            try {
+              hunt = pickHunt(hunts, tired); let id = open;
+              if (id) hunt = "";   // a search paid for earlier that never finished loading: pick it up instead of paying again
+              else {
+                const dead = Object.entries(depts).filter(([, [n, ok]]) => n >= 60 && ok === 0).map(([k]) => k).slice(0, 8);
+                setBusy(`${tag}searching Amazon for products ${HUNT_TEXT[hunt]} (about ${cost} credits)…`);
+                const j = await post("/api/discover/azfind", { limit: size, minCost: Math.min(20, money.maxCost / 2), maxCost: money.maxCost, hunt, skipAsins: readJson<string[]>("discover:azasins", []).slice(-5000), skipDepts: dead });
+                id = j.id as string; put("discover:azjob", id);
+              }
+              setBusy(`${tag}waiting for Bright Data to deliver the products (up to 5 minutes)…`);
+              const until = Date.now() + 6 * 60_000; let got: { rows: AzRow[]; records: number } | null = null;
+              while (!got && Date.now() < until && !stopRef.current) {
+                const r = await fetch(`/api/discover/azfind?id=${encodeURIComponent(id!)}`); const j = await r.json().catch(() => ({}));
+                if (!r.ok) { if (j.code !== "rate") put("discover:azjob", ""); throw Object.assign(new Error(j.error || `Request failed (${r.status})`), { code: j.code }); }
+                if (j.status === "ready") got = j; else await new Promise((x) => setTimeout(x, POLL.ms));
+              }
+              if (!got) { setAzNote("The Amazon search is still being prepared. Press the button again in a minute: it picks up where it left off and isn't paid for twice."); break; }
+              put("discover:azjob", ""); paid(Math.ceil((got.records * 5) / 3));
+              put("discover:azasins", JSON.stringify([...readJson<string[]>("discover:azasins", []), ...got.rows.map((r) => r.asin)].filter((x) => /^[A-Z0-9]{10}$/.test(x)).slice(-6000)));
+              rowsNow = [...rowsNow, ...got.rows.filter((r) => !seenNow.has(r.upc))]; keepRows();
+            } catch (e) {
+              const code = (e as { code?: string }).code;
+              if (code === "none" && hunt && empties < 3) { empties++; tired.add(hunt); round--; continue; }   // nothing matched: free, so try the next kind of search
+              if (code === "funds" || code === "denied") { best = true; setAzNote(`${(e as Error).message} Using Amazon's best-seller pages instead (1 credit per product).`); round--; continue; }
+              throw e;
+            }
+          }
+        }
+        const todo = rowsNow.slice(0, 150); if (!todo.length) continue;
+        setBusy(`${tag}checking ${todo.length} Amazon products on eBay by barcode (free)…`);
+        const r = await checkRows(todo, seenNow);
+        found += r.found; checked += todo.filter((x) => seenNow.has(x.upc)).length;
+        for (const x of todo) if (seenNow.has(x.upc)) { if (hunt) bump(hunts, hunt, r.hits.includes(x.asin)); bump(depts, x.dept ?? "", r.hits.includes(x.asin)); }
+        put("discover:hunts", JSON.stringify(hunts)); put("discover:depts", JSON.stringify(depts));
+        rowsNow = rowsNow.filter((x) => !seenNow.has(x.upc)); keepRows();
+      }
+      if (checked) setAzNote(`Checked ${checked} Amazon products on eBay: ${found} profitable. About ${spent} credits used.`);
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(""); }
+  }
   async function checkAz() {
     if (busy || needShip()) return;
     setError(""); setOpen(""); saveInputs(); stopRef.current = false;
-    let seenNow = new Set(azSeen); let found = 0; let batches = 0;
+    const seenNow = new Set(azSeen); let found = 0; const before = seenNow.size;
     try {
       for (let b = 1; b <= 3 && found < WANT && !stopRef.current; b++) {
         const todo = azRows.filter((r) => !seenNow.has(r.upc)).slice(0, 150); if (!todo.length) break;
-        batches = b;
-        setBusy(`Batch ${b} of 3 (${found} found so far): checking ${todo.length} Amazon products on eBay by UPC. Free (eBay calls only). About a minute…`);
-        const j = await post("/api/discover/azlist", { rows: todo, ship: money.ship, minProfit: money.minProfit, fee: money.fee, tax: money.tax, extra: money.extra, maxCost: money.maxCost });
-        addCalls(j.calls?.ebay ?? todo.length);
-        const matched = j.results as Matched[];
-        (j.checked as string[]).forEach((u) => seenNow.add(u)); setAzSeen(new Set(seenNow)); put("discover:azseen", JSON.stringify([...seenNow].slice(-8000)));
-        setResults((prev) => [...prev.filter((p) => !matched.some((m) => m.c.id === p.c.id)), ...matched].slice(-60));
-        setDropped((prev) => [...prev, ...(j.dropped as { label: string; why: string }[])].slice(-120));
-        setFunnels((p) => [{ at: Date.now(), source: "Amazon list", steps: j.funnel.steps }, ...p].slice(0, 4));
-        found += matched.filter((x) => { const o = evaluate(x.c, x.c.demand, x.match, money); return !("skip" in o) && o.net >= money.minProfit; }).length;
+        setBusy(`Batch ${b} of 3 (${found} found so far): checking ${todo.length} Amazon products on eBay by barcode (free). About a minute…`);
+        found += (await checkRows(todo, seenNow)).found;
       }
-      if (batches) setAzNote(`Checked ${[...seenNow].length - azSeen.size} products on eBay: ${found} profitable. ${azRows.filter((r) => !seenNow.has(r.upc)).length} left in the file.`);
+      setAzNote(`Checked ${seenNow.size - before} products on eBay: ${found} profitable. ${azRows.filter((r) => !seenNow.has(r.upc)).length} left in the file.`);
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(""); }
   }
@@ -368,6 +473,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
                   <span>Buy at Amazon <b>{usd(o.cost)}</b>{(dv?.shipCost ?? 0) > 0 ? <i className="text-zinc-400"> (incl. {usd(dv!.shipCost!)} delivery)</i> : null}{money.extra > 0 ? <i className="text-zinc-400"> + {money.extra}% tax = {usd(o.cost * (1 + money.extra / 100))}</i> : null}</span>
                   <span>Sell for about <b>{usd(o.sell)}</b> <i className="text-zinc-400">(eBay, {c.prices.sold !== undefined ? "sold-price based" : "asking price"})</i></span>
                   <span>Net profit <b className="text-emerald-700">{usd(o.net)}</b> <i className="text-zinc-400">(estimated)</i></span>
+                  <span title="If Amazon's price is above this today, skip it">Don&apos;t pay over <b>{usd(o.maxBuy)}</b></span>
+                  <span title="Prove it sells before you put more money in">First buy <b>{o.firstBuy} unit{o.firstBuy === 1 ? "" : "s"}</b></span>
                   <span>Margin {(o.margin * 100).toFixed(0)}% · ROI {(o.roi * 100).toFixed(0)}%</span>
                   <span>Sold on eBay <b>{c.demand.soldTotal}</b> <i className="text-zinc-400">(eBay count, {c.demand.withSold} listing{c.demand.withSold === 1 ? "" : "s"})</i></span>
                   <span>About {c.demand.perMonth.toFixed(1)} a month <i className="text-zinc-400">(at least)</i></span>
@@ -384,7 +491,8 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
               <a href={m.url} target="_blank" rel="noreferrer" className="underline text-zinc-700">Amazon page</a>
               <a href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(upc || c.amazonQuery)}&LH_Sold=1&LH_Complete=1&LH_ItemCondition=1000`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Sold on eBay</a>
               <a href={`https://www.ebay.com/sh/research?marketplace=EBAY-US&keywords=${encodeURIComponent(c.amazonQuery || upc || "")}&dayRange=90&tabName=SOLD`} target="_blank" rel="noreferrer" className="underline text-zinc-700">Product Research (90 days)</a>
-              <button onClick={() => onImport(m.url)} className="rounded bg-zinc-900 px-2.5 py-1 text-white">Import this</button>
+              <button onClick={() => onImport(m.url, o.sell)} className="rounded bg-zinc-900 px-2.5 py-1 text-white">Import and list at {usd(o.sell)}</button>
+              <button onClick={() => recheck(r)} disabled={!!busy} className="underline text-zinc-700 disabled:opacity-50">Re-check Amazon now</button>
               <button onClick={() => setSaved((p) => (p.includes(key) ? p.filter((x) => x !== key) : [...p, key]))} className="underline text-zinc-700">{saved.includes(key) ? "★ Saved" : "☆ Save"}</button>
               <button onClick={() => setDismissed((p) => [...p, key])} className="underline text-zinc-500">Not interested</button>
               {m.brand && <button onClick={() => { const b = m.brand.toLowerCase(); if (!excluded.includes(b)) { const next = exclude ? `${exclude}, ${b}` : b; setExclude(next); put("discover:exclude", next); } setDismissed((p) => [...p, key]); }} className="underline text-zinc-500">Never show {m.brand}</button>}
@@ -413,20 +521,22 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
           <label>Max cost to buy $<input inputMode="decimal" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} className={`${inp} w-full mt-1`} /></label>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <button onClick={scanEbay} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : "Find Amazon deals"}</button>
+          <button onClick={findDeals} disabled={!!busy} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white disabled:opacity-50">{busy ? "Working…" : "Find deals"}</button>
           {busy && <button onClick={() => { stopRef.current = true; }} className="rounded border border-zinc-300 px-3 py-2 text-sm">Stop after this step</button>}
-          {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-2 text-sm">Check {Math.min(BATCH, waiting.length)} more on Amazon <span className="text-zinc-500">({waiting.length} waiting)</span></button>}
         </div>
-        <div className="border-t border-zinc-100 pt-3 space-y-2">
-          <p className="text-xs text-zinc-600"><b>Amazon list</b>: load a file from Bright Data&apos;s Amazon products dataset. It starts from Amazon products that already have a UPC, so no eBay category scan is needed.</p>
-          <div className="flex flex-wrap items-center gap-3">
-            <label className={`rounded border border-zinc-300 px-3 py-2 text-sm ${busy ? "opacity-50" : "cursor-pointer"}`}>Load Amazon file<input type="file" accept=".csv,.json,.jsonl,.ndjson,.txt" className="hidden" disabled={!!busy} onChange={loadAz} /></label>
-            {azWaiting > 0 && !busy && <button onClick={checkAz} className="rounded bg-zinc-900 px-4 py-2 text-sm text-white">Check {Math.min(150, azWaiting)} on eBay <span className="text-zinc-300">({azWaiting} waiting)</span></button>}
-          </div>
-          {azNote && <p className="text-xs text-zinc-500">{azNote}</p>}
-        </div>
-        <p className="text-xs text-zinc-500">{busy || `Keeps scanning (up to ${ROUNDS} rounds) until it finds ${WANT} profitable products: it looks for products that sell on eBay, then finds each one on Amazon by UPC (never a title guess).`}</p>
+        <p className="text-xs text-zinc-500">{busy || `Searches Amazon for in-stock products from about $20 to $${money.maxCost} that are selling, checks each one on eBay by barcode, then re-reads the winners live. Stops at ${WANT} profitable products or ${SIZES.length} rounds (up to about ${Math.ceil(SIZES.reduce((a, b) => a + b, 0) * 5 / 3)} credits).`}</p>
+        {azNote && <p className="text-xs text-zinc-700">{azNote}</p>}
         {error && <p className="text-sm text-red-700">{error}</p>}
+        <details className="text-xs text-zinc-600">
+          <summary className="cursor-pointer text-zinc-500">Other ways to search{waiting.length + azWaiting > 0 ? ` (${waiting.length + azWaiting} products waiting)` : ""}</summary>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <button onClick={scanEbay} disabled={!!busy} className="rounded border border-zinc-300 px-3 py-1.5 disabled:opacity-50">Scan eBay categories first</button>
+            {waiting.length > 0 && !busy && <button onClick={checkMore} className="rounded border border-zinc-300 px-3 py-1.5">Check {Math.min(BATCH, waiting.length)} more on Amazon ({waiting.length} waiting)</button>}
+            <label className={`rounded border border-zinc-300 px-3 py-1.5 ${busy ? "opacity-50" : "cursor-pointer"}`}>Load Amazon file<input type="file" accept=".csv,.json,.jsonl,.ndjson,.txt" className="hidden" disabled={!!busy} onChange={loadAz} /></label>
+            {azWaiting > 0 && !busy && <button onClick={checkAz} className="rounded border border-zinc-300 px-3 py-1.5">Check {Math.min(150, azWaiting)} on eBay ({azWaiting} waiting)</button>}
+          </div>
+          <p className="mt-1 text-zinc-500">The eBay scan uses far more eBay calls and finds less. Don&apos;t buy a dataset file for this: the marketplace download has a $250 minimum, and Find deals does the same search on your free credits.</p>
+        </details>
         <details className="text-xs text-zinc-600">
           <summary className="cursor-pointer text-zinc-500">Settings</summary>
           <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -436,14 +546,14 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
             <label title="Texas sales tax in Sugar Land is 8.25%. Set 0 if you buy tax-exempt. Shared with the Calculator.">Sales tax + extras on cost %<input inputMode="decimal" value={taxPct} onChange={(e) => { setTaxPct(e.target.value); put("calc:extra", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
           </div>
           <p className="mt-2 text-zinc-500">Delivery rule: an item is only &quot;ready to buy&quot; when it can reach you within {days} day{days === 1 ? "" : "s"} <i>and you confirmed it</i>. Amazon&apos;s data shows the arrival date for the scraper&apos;s location, not yours, so open the Amazon page, read the date for {zip || "your ZIP"} and paste it into the box on the card.</p>
-          <p className="mt-1 text-zinc-500">Amazon (Bright Data): {status === null ? "…" : status.brightdata ? <b className="text-emerald-700">connected</b> : <b className="text-red-700">not connected</b>}, about {credits} of 5,000 free credits used this month{saveCr ? `, ${saveCr} saved by skipping doomed leads` : ""}. eBay lookups today: about {ebayCalls} of 5,000.</p>
+          <p className="mt-1 text-zinc-500">Amazon (Bright Data): {status === null ? "…" : status.brightdata ? <b className="text-emerald-700">connected</b> : <b className="text-red-700">not connected</b>}, about <input aria-label="Credits used this month" inputMode="numeric" value={credits} onChange={(e) => { const v = Math.max(0, Math.round(num(e.target.value, 0))); setCredits(v); put(monthKey, String(v)); }} className="w-16 rounded border border-zinc-300 px-1 text-center" /> of 5,000 free credits used this month (match it to Bright Data&apos;s own page; Opex stops at {CREDIT_CAP}){saveCr ? `, ${saveCr} saved by skipping doomed leads` : ""}. eBay lookups today: about {ebayCalls} of 5,000.</p>
         </details>
       </div>
 
       {/* 2. what the last scan did, in one line, with the detail folded away */}
       {last && (
         <details className="rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-600">
-          <summary className="cursor-pointer">Last scan ({ago(last.at)}): {last.steps[0]?.n.toLocaleString()} eBay listings → {last.steps[last.steps.length - 1]?.n} with a UPC → <b>{good.length}</b> profitable on Amazon</summary>
+          <summary className="cursor-pointer">Last scan ({ago(last.at)}): {last.source === "Amazon list" ? <>{last.steps[0]?.n.toLocaleString()} Amazon products → {last.steps[2]?.n ?? 0} also on eBay → {last.steps[last.steps.length - 1]?.n} with a big enough price gap and real sales</> : <>{last.steps[0]?.n.toLocaleString()} eBay listings → {last.steps[last.steps.length - 1]?.n} with a UPC</>}. <b>{good.length}</b> profitable on your list</summary>
           <ol className="mt-2 space-y-0.5">{last.steps.map((s, i) => <li key={i} className="flex gap-2"><b className="w-12 shrink-0 text-right tabular-nums text-zinc-900">{s.n}</b><span>{s.label}</span></li>)}</ol>
           {amzNote && <p className="mt-2">{amzNote}</p>}
           {d && (
@@ -487,7 +597,7 @@ export default function Discover({ onImport }: { onImport: (url: string) => void
       )}
 
       {!busy && last && good.length === 0 && (
-        <p className="text-sm text-zinc-600">Nothing cleared your ${money.minProfit} minimum this time{near.length ? ", but the closest misses are below" : ""}. Press Find Amazon deals again for the next batch.</p>
+        <p className="text-sm text-zinc-600">Nothing cleared your ${money.minProfit} minimum this time{near.length ? ", but the closest misses are below" : ""}. Press Find deals again: it never checks the same product twice.</p>
       )}
       {hiddenList.length > 0 && (
         <div className="rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900 space-y-1">

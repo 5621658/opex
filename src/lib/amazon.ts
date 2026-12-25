@@ -257,7 +257,7 @@ export async function enrichVariationImages(
 }
 
 /** Bright Data's discovery calls. `by` is "upc" (exact barcode lookup) or "keyword". Costs one credit per record returned. */
-async function discoverRaw(by: "upc" | "keyword", input: Record<string, string>[], limit: number | undefined, deadlineMs: number): Promise<Raw[]> {
+async function discoverRaw(by: "upc" | "keyword" | "best_sellers_url", input: Record<string, string>[], limit: number | undefined, deadlineMs: number): Promise<Raw[]> {
   const dataset = env("BRIGHTDATA_AMAZON_DATASET_ID", false) || "gd_l7q7dkf244hwjntr0";
   const body = JSON.stringify(limit ? { input, limit_per_input: limit } : { input });
   const q = `dataset_id=${dataset}&notify=false&include_errors=true&format=json&type=discover_new&discover_by=${by}`;
@@ -288,3 +288,5 @@ async function discoverRaw(by: "upc" | "keyword", input: Record<string, string>[
 export const discoverAmazon = (keywords: string[], limit = 3, deadlineMs = 90_000) => discoverRaw("keyword", keywords.map((keyword) => ({ keyword })), limit, deadlineMs);
 /** Find the Amazon product(s) that carry these UPC barcodes. Exact, so no guessing from titles. */
 export const discoverAmazonByUpc = (upcs: string[], deadlineMs = 240_000) => discoverRaw("upc", upcs.map((upc) => ({ upc })), undefined, deadlineMs);
+/** Products on Amazon best-seller pages. One credit per record. */
+export const discoverBestSellers = (urls: string[], limit: number, deadlineMs = 270_000) => discoverRaw("best_sellers_url", urls.map((url) => ({ url })), limit, deadlineMs);

@@ -4,8 +4,9 @@ import type { Product } from "@/lib/types";
 import Editor from "./Editor";
 import Research from "./Research";
 import Discover from "./Discover";
+import StockWatch, { StockLine } from "./StockWatch";
 
-type Row = { id: string; asin: string; status: string; error?: string; draftStatus: string; createdAt: string; sourceUrl: string; title: string; thumb: string | null; offerIds: string[] };
+type Row = { id: string; asin: string; status: string; error?: string; draftStatus: string; createdAt: string; sourceUrl: string; title: string; thumb: string | null; offerIds: string[]; cost?: number | null; listAt?: number | null };
 const STAGES = [
   ["retrieving", "Retrieving product information"],
   ["extracting", "Extracting images and variations"],
@@ -22,6 +23,7 @@ export default function App() {
   const [dup, setDup] = useState<string | null>(null);
   const [current, setCurrent] = useState<{ id: string; product: Product } | null>(null);
   const [rows, setRows] = useState<Row[]>([]);
+  const [watchTick, setWatchTick] = useState(0);
   const [ebay, setEbay] = useState<boolean | null>(null);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -48,7 +50,7 @@ export default function App() {
   }
   async function clearFailed() { await fetch("/api/history", { method: "DELETE" }); loadHistory(); }
 
-  async function run(target: string, force = false) {
+  async function run(target: string, force = false, listAt?: number) {
     setTab("import"); setError(""); setDup(null); setCurrent(null); setBusy(true); setStage("retrieving");
     const id = crypto.randomUUID();
     timer.current = setInterval(async () => {
@@ -59,7 +61,12 @@ export default function App() {
       const j = await r.json();
       if (r.status === 409) { setDup(j.existingId); setError(j.error); }
       else if (!r.ok) setError(j.error || "Import failed");
-      else { setCurrent({ id, product: j.product }); setUrl(""); }
+      else {
+        let product = j.product as Product;
+        // came from a Discover card: start with the price eBay buyers pay, still editable. Variation listings keep a price per size/color.
+        if (listAt && !product.variations.length) { product = { ...product, price: listAt.toFixed(2) }; await fetch(`/api/import/${id}`, { method: "PATCH", body: JSON.stringify({ product }) }).catch(() => undefined); }
+        setCurrent({ id, product }); setUrl("");
+      }
     } catch { setError("Network error. Your progress is saved in history; try again."); }
     finally { if (timer.current) clearInterval(timer.current); setBusy(false); setStage(null); loadHistory(); }
   }
@@ -112,7 +119,7 @@ export default function App() {
         </>
       )}
 
-      {tab === "discover" && <Discover onImport={(u) => { setUrl(u); setTab("import"); }} />}
+      {tab === "discover" && <Discover onImport={(u, listAt) => { setUrl(u); if (!busy) run(u, false, listAt); else setTab("import"); }} />}
       {tab === "research" && <Research onImport={(u) => { setUrl(u); setTab("import"); }} />}
 
       {tab === "history" && (
@@ -121,6 +128,7 @@ export default function App() {
             <h2 className="text-sm font-medium text-zinc-500">{rows.length} import{rows.length === 1 ? "" : "s"}</h2>
             {failedCount > 0 && <button onClick={clearFailed} className="text-sm text-zinc-500 hover:text-red-600">Clear {failedCount} failed</button>}
           </div>
+          <StockWatch rows={rows} onDone={() => setWatchTick((n) => n + 1)} />
           {rows.length === 0 ? <p className="text-sm text-zinc-400">Nothing imported yet.</p> : (
             <ul className="divide-y divide-zinc-200 rounded-lg border border-zinc-200 bg-white">
               {rows.map((r) => (
@@ -129,6 +137,7 @@ export default function App() {
                   <div className="min-w-0 flex-1">
                     <button onClick={() => open(r.id)} disabled={r.status === "failed"} className="block max-w-full truncate text-left text-sm font-medium hover:underline disabled:no-underline disabled:cursor-default">{r.title}</button>
                     <p className="text-xs text-zinc-500">{new Date(r.createdAt).toLocaleString()} · {r.asin}</p>
+                    {r.status !== "failed" && <StockLine key={watchTick} row={r} />}
                     {r.error && <p className="text-xs text-red-600 truncate" title={r.error}>{r.error}</p>}
                   </div>
                   <div className="text-right text-xs space-y-1 shrink-0">

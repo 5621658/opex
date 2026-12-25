@@ -185,6 +185,25 @@ export function packOf(t: string): number {
   return Number.isFinite(n) && n >= 1 && n <= 500 ? n : 1;
 }
 
+/** How many units a listing sells as a multipack: "5 Pack", "pack of 5", "lot of 3", "2x Foo", "Foo x2". Undefined when the title doesn't say. */
+export function multipackOf(t: string): number | undefined {
+  const s = t.toLowerCase();
+  const m = s.match(/\b(?:lot|set|pack|packs|bundle|case|box|qty|quantity)(?: of|:)? ?\(?(\d{1,3})\b(?! ?(?:oz|ml|lb|g|in|inch|ft|mm|cm|w|v|mah|gb|tb)\b)/) ?? s.match(/\b(\d{1,3})[ -]?(?:pack|packs|pk|pks)\b/) ?? s.match(/^\(?(\d{1,2}) ?x\)? /) ?? s.match(/ x ?(\d{1,2})\)?$/);
+  const n = m ? Number(m[1]) : NaN;
+  return n >= 1 && n <= 500 ? n : undefined;
+}
+const countsIn = (t: string) => new Set([...t.toLowerCase().matchAll(/\b(\d{1,3})[ -]?(?:pack|packs|pk|pcs?|pieces?|count|ct|pairs?|rolls?|cans?|bottles?|bars?|units?|sets?|sticks?)\b/g)].map((m) => Number(m[1])));
+/**
+ * Sellers often put a single item's UPC on a "5 pack", so an exact UPC match can still compare five units with one. Returns how many Amazon units make up
+ * one eBay listing: 1 = same size (or eBay's title says nothing), 5 = eBay sells five of what Amazon sells, 0 = different sizes that don't divide evenly.
+ */
+export function packRatio(ebayTitle: string, amazonTitle: string): number {
+  const e = multipackOf(ebayTitle), a = multipackOf(amazonTitle);
+  if (e === undefined) return a !== undefined && a > 1 && /\b(single|1 count|1ct|one)\b/i.test(ebayTitle) ? 0 : 1;
+  if (e === (a ?? 1) || countsIn(amazonTitle).has(e)) return 1;
+  const r = e / (a ?? 1); return Number.isInteger(r) ? r : 0;
+}
+
 const digits = (s: string) => s.replace(/\D/g, "").replace(/^0+/, "");
 export function bestMatch(c: { tokens: string[]; model: string[]; gtin?: string; label?: string; path?: string }, cands: AmzCand[], why?: string[]): Match | undefined {
   let best: Match | undefined; let bestScore = 0;
@@ -231,7 +250,7 @@ export function conflicts(ebayTitle: string, amazonTitle: string): string[] {
 // ---------- the score ----------
 export type Flag = { level: "warn" | "info"; text: string };
 export type Opportunity = {
-  sell: number; cost: number; net: number; fee: number; margin: number; roi: number;
+  sell: number; cost: number; maxBuy: number; firstBuy: number; net: number; fee: number; margin: number; roi: number;
   yourUnits: number;        // units a month you could expect with an equal share of the market (estimated)
   monthlyProfit: number; daysPerSale?: number;
   score: number; verdict: "Strong" | "Maybe" | "Weak" | "Skip";
@@ -255,12 +274,19 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   // saved results are re-checked with the current rules, so a match found by an older version can't stay on the list
   const bad = rejectReason({ label: c.label ?? "", path: c.path }, m); if (bad) return { skip: bad };
   if (m.available === false) return { skip: `${where} shows it as unavailable or out of stock, so that price isn't one you can actually pay.` };
+  if ((m.how === "upc" || m.how === "upc-search") && c.label) {   // the same barcode on a multipack is not the same purchase
+    const r = packRatio(c.label, m.title);
+    if (r === 0) return { skip: "Pack size differs between eBay and Amazon, so the prices can't be compared." };
+    if (r > 1) return { skip: `Pack size trap: eBay sells ${multipackOf(c.label)} together, Amazon's page is ${multipackOf(m.title) ?? 1}. You'd have to buy ${r}, about $${(m.price * r).toFixed(2)}, not $${m.price.toFixed(2)}.` };
+  }
   const dl = m.delivery; const dlvCost = dl?.shipCost ?? 0; const buy = m.price + dlvCost;   // what you pay the store: price plus any delivery charge
   if (buy > money.maxCost) return { skip: `Costs $${buy.toFixed(2)} at ${where}${dlvCost ? ` ($${m.price.toFixed(2)} + $${dlvCost.toFixed(2)} delivery)` : ""}, over your $${money.maxCost} limit.` };
   // What you can count on selling for: the cheaper quarter of today's listings, or what listings that have really sold are priced at, whichever is LOWER.
   const sold = c.prices.sold;
   const sell = Math.max(sold !== undefined ? Math.min(c.prices.p25, sold) : c.prices.p25, 0);
   const { fee, net, margin, roi } = netProfit(sell, buy, money);
+  // the most you can pay on Amazon (before sales tax) and still clear your minimum, so a changed price is a yes/no at a glance
+  const maxBuy = Math.max(0, (sell - fee - money.ship - money.minProfit) / (1 + money.extra / 100));
   const reasons: string[] = []; const flags: Flag[] = [];
 
   const yourUnits = d.perMonth / (c.sellers + 1);
@@ -307,8 +333,9 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
   if (d.oldestMonths > 0 && d.oldestMonths < 2) { score *= 0.85; flags.push({ level: "warn", text: "The listings checked are under 2 months old. New releases and hyped items sell fast, then fade, and are often sold out at Amazon. Check the 90-day sold numbers." }); }
   const onSale = m.regular !== undefined && m.regular > m.price * 1.15;
   if (onSale) { score *= 0.9; flags.push({ level: "info", text: `On sale at ${where} (was $${m.regular!.toFixed(2)}). A sale ends and stock runs out, so this is a one-time buy, not a repeatable supply. The monthly figure is the market's, not a promise you can keep buying.` }); }
-  const ageH = m.fetchedAt ? (now - m.fetchedAt) / HOUR : 0;
-  if (ageH > 24) flags.push({ level: "warn", text: `The ${where} price is ${Math.round(ageH)} hours old. Sale prices change fast: re-check it before you buy.` });
+  if (!m.fetchedAt) flags.push({ level: "warn", text: `It isn't known when this ${where} price was read: re-check it before you buy.` });
+  const ageH = m.fetchedAt ? (now - m.fetchedAt) / HOUR : 999;
+  if (m.fetchedAt && ageH > 24) flags.push({ level: "warn", text: `The ${where} price is ${Math.round(ageH)} hours old. Sale prices change fast: re-check it before you buy.` });
   if (m.brand && !/^(generic|unbranded)$/i.test(m.brand)) flags.push({ level: "info", text: `Brand: ${m.brand}. Some brands block resellers or file takedowns on eBay.` });
 
   score = Math.round(clamp(score / 100) * 100);
@@ -327,7 +354,8 @@ export function evaluate(c: Pick<Cluster, "prices" | "sellers"> & { label?: stri
     tier = gaps.length ? "estimated" : "verified";
     tierWhy = gaps.length ? `Exact UPC match, but ${gaps.join("; ")}.` : "Exact UPC match, sales seen on several listings, in stock, price fresh, delivery to you confirmed.";
   }
-  return { sell, cost: buy, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, tier, tierWhy, qual, delivery: dl, reasons, flags };
+  const firstBuy = yourUnits >= 6 && tier === "verified" ? 3 : yourUnits >= 3 ? 2 : 1;   // a test buy: about two weeks of your share, never more than 3
+  return { sell, cost: buy, maxBuy, firstBuy, net, fee, margin, roi, yourUnits, monthlyProfit, daysPerSale, score, verdict, risk, tier, tierWhy, qual, delivery: dl, reasons, flags };
 }
 
 // ---------- learning from what was dropped, so credits aren't spent on leads that will fail ----------

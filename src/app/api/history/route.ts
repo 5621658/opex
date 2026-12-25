@@ -7,6 +7,7 @@ export async function GET() {
   const rows = (data ?? []).map((r: any) => ({
     id: r.id, asin: r.asin, status: r.status, error: r.error, draftStatus: r.draft_status, createdAt: r.created_at, sourceUrl: r.source_url,
     title: r.product?.ebayTitle || r.product?.title || r.asin, thumb: r.product?.images?.[0] ?? null, offerIds: r.ebay_offer_ids ?? [],
+    cost: typeof r.product?.amazonPrice === "number" ? r.product.amazonPrice : null, listAt: Number(r.product?.price) > 0 ? Number(r.product.price) : null,
   }));
   return Response.json({ rows });
 }
