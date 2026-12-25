@@ -289,4 +289,4 @@ export const discoverAmazon = (keywords: string[], limit = 3, deadlineMs = 90_00
 /** Find the Amazon product(s) that carry these UPC barcodes. Exact, so no guessing from titles. */
 export const discoverAmazonByUpc = (upcs: string[], deadlineMs = 240_000) => discoverRaw("upc", upcs.map((upc) => ({ upc })), undefined, deadlineMs);
 /** Products on Amazon best-seller pages. One credit per record. */
-export const discoverBestSellers = (urls: string[], limit: number, deadlineMs = 270_000) => discoverRaw("best_sellers_url", urls.map((url) => ({ url })), limit, deadlineMs);
+export const discoverBestSellers = (urls: string[], limit: number, deadlineMs = 270_000) => discoverRaw("best_sellers_url", urls.map((category_url) => ({ category_url })), limit, deadlineMs);
