@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { confirmDelivery, localDay } from "@/lib/delivery";
 import { demandFor, netProfit, type Money } from "@/lib/discover";
 import type { SoldInfo } from "@/lib/ebay";
 import { keyOfItem, readPaste, type PasteItem } from "@/lib/pasteparse";
@@ -14,6 +15,11 @@ const median = (a: number[]) => { const s = [...a].sort((x, y) => x - y); const 
 const low = (a: number[]) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor((s.length - 1) * 0.25)]; };
 const FRESH = 12 * 3600_000;
 const CHUNK = 10;
+type Dated = { days: number; text: string; at: number };
+const storeOf = (i: PasteItem) => (i.store ? "AliExpress" : "Amazon");
+const bulky = (t: string) => [...t.matchAll(/(\d{2,3})\s*(?:x|×)\s*(\d{2,3})\s*(?:inch|in\b|")/gi)].some((m) => Math.max(Number(m[1]), Number(m[2])) >= 18);
+/** "Sat, Jan 2": the day you have to ship an order placed today. */
+export const shipBy = (days: number, now = Date.now()) => new Date(`${localDay(now + days * 86400_000)}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
 
 /** What one product would earn, from the eBay listings you haven't ruled out. */
 export function value(row: Row, no: Set<string>, money: Money) {
@@ -71,8 +77,8 @@ function Compare({ row, hits, onNo }: { row: Row; hits: Hit[]; onNo: (itemId: st
   return (
     <div className="flex gap-3 overflow-x-auto pb-1">
       <figure className="w-28 shrink-0 text-[11px] text-zinc-600">
-        <Photo src={row.item.image} alt="Amazon item" />
-        <figcaption><b>Amazon {usd(row.item.price)}</b><br /><a href={row.item.url} target="_blank" rel="noreferrer" className="underline">open</a></figcaption>
+        <Photo src={row.item.image} alt={`${storeOf(row.item)} item`} />
+        <figcaption><b>{storeOf(row.item)} {usd(row.item.price)}</b><br /><a href={row.item.url} target="_blank" rel="noreferrer" className="underline">open</a></figcaption>
       </figure>
       <div className="w-px shrink-0 bg-zinc-200" />
       {order.map((h) => (
@@ -94,21 +100,25 @@ function Compare({ row, hits, onNo }: { row: Row; hits: Hit[]; onNo: (itemId: st
 export default function PasteScout({ money, maxDays, excluded, onImport }: { money: Money; maxDays: number; excluded: string[]; onImport: (url: string, listAt?: number) => void }) {
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [no, setNo] = useState<string[]>([]); const [yes, setYes] = useState<string[]>([]);
+  const [dates, setDates] = useState<Record<string, Dated>>({}); const [typed, setTyped] = useState<Record<string, string>>({}); const [dateMsg, setDateMsg] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(""); const [note, setNote] = useState(""); const [error, setError] = useState("");
   const rowsRef = useRef<Record<string, Row>>({}); const working = useRef(false);
   const update = (next: Record<string, Row>) => {
     const keep = Object.fromEntries(Object.entries(next).slice(-300));
     rowsRef.current = keep; setRows(keep); save("paste:rows", keep);
   };
-  useEffect(() => { rowsRef.current = read("paste:rows", {}); setRows(rowsRef.current); setNo(read("paste:no", [])); setYes(read("paste:yes", [])); }, []);
+  useEffect(() => { rowsRef.current = read("paste:rows", {}); setRows(rowsRef.current); setNo(read("paste:no", [])); setYes(read("paste:yes", [])); setDates(read("paste:dates", {})); }, []);
 
-  const tooSlow = (i: PasteItem) => i.days !== undefined && i.days > maxDays;
-  const skipped = (i: PasteItem) => i.price > money.maxCost || tooSlow(i) || /\b(renewed|refurbished|pre-?owned|open box|used)\b/i.test(i.title) || excluded.some((x) => i.title.toLowerCase().includes(x));
+  // a delivery date you read off the product page today replaces the one from the results page
+  const own = (i: PasteItem) => { const d = dates[keyOfItem(i)]; return d && Date.now() - d.at < 24 * 3600_000 ? d : undefined; };
+  const daysOf = (i: PasteItem) => own(i)?.days ?? i.days;
+  const tooSlow = (i: PasteItem) => (daysOf(i) ?? 0) > maxDays;
+  const skipped = (i: PasteItem) => i.price > money.maxCost || tooSlow(i) || !!i.options || /\b(renewed|refurbished|pre-?owned|open box|used)\b/i.test(i.title) || excluded.some((x) => i.title.toLowerCase().includes(x));
 
   async function take(items: PasteItem[]) {
     if (working.current) return;
     setError(""); setNote("");
-    if (!items.length) { setError("No listings found in what you pasted. On the Amazon results page press Ctrl+A, then Ctrl+C, then paste here."); return; }
+    if (!items.length) { setError("No listings found in what you pasted. On an Amazon or AliExpress results page press Ctrl+A, then Ctrl+C, then paste here."); return; }
     if (!(money.ship > 0)) { setError("Enter what a shipping label costs you (Shipping label $ below), then paste again."); return; }
     const next = { ...rowsRef.current };
     for (const item of items) {
@@ -120,13 +130,14 @@ export default function PasteScout({ money, maxDays, excluded, onImport }: { mon
     update(next);
     const late = items.filter(tooSlow).length, pricey = items.filter((i) => i.price > money.maxCost).length;
     const todo = items.filter((i) => !skipped(i) && !next[keyOfItem(i)].hits);
-    const lead = `Read ${items.length} listings${late ? `, ${late} too slow (over ${maxDays} days)` : ""}${pricey ? `, ${pricey} cost over $${money.maxCost}` : ""}.`;
+    const multi = items.filter((i) => i.options).length;
+    const lead = `Read ${items.length} listings${late ? `, ${late} too slow (over ${maxDays} days)` : ""}${pricey ? `, ${pricey} cost over $${money.maxCost}` : ""}${multi ? `, ${multi} hide several sizes behind one price` : ""}.`;
     working.current = true;
     try {
       for (let i = 0; i < todo.length; i += CHUNK) {
         const part = todo.slice(i, i + CHUNK);
         setBusy(`${lead} Checking eBay: ${i} of ${todo.length}…`);
-        const r = await fetch("/api/discover/paste", { method: "POST", body: JSON.stringify({ items: part.map((p) => ({ key: keyOfItem(p).slice(0, 100), title: p.title, price: p.price })), money }) });
+        const r = await fetch("/api/discover/paste", { method: "POST", body: JSON.stringify({ items: part.map((p) => ({ key: keyOfItem(p).slice(0, 100), title: p.title, price: p.price, store: p.store })), money }) });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
         const done = { ...rowsRef.current };
@@ -138,7 +149,7 @@ export default function PasteScout({ money, maxDays, excluded, onImport }: { mon
         const limit = (j.items as Checked[]).find((c) => /call limit/i.test(c.error ?? ""));
         if (limit) throw new Error(limit.error);
       }
-      setNote(`${lead} Checked ${todo.length} new ones on eBay. Click Next on Amazon and paste that page too.`);
+      setNote(`${lead} Checked ${todo.length} new ones on eBay. Go to the next results page and paste that one too.`);
     } catch (e) { setError((e as Error).message); setNote(lead); }
     finally { working.current = false; setBusy(""); }
   }
@@ -152,7 +163,8 @@ export default function PasteScout({ money, maxDays, excluded, onImport }: { mon
   const rest = all.filter((x) => !good.includes(x));
   const why = (x: (typeof all)[number]) => {
     const i = x.row.item;
-    if (tooSlow(i)) return `arrives in ${i.days} days`;
+    if (tooSlow(i)) return `arrives in ${daysOf(i)} days${i.fastest && !own(i) ? " at the very fastest" : ""}`;
+    if (i.options) return `one price for several options (${i.options}), so it can't be compared fairly`;
     if (i.price > money.maxCost) return `costs ${usd(i.price)}`;
     if (skipped(i)) return "used, renewed or on your never-show list";
     if (x.row.error) return x.row.error;
@@ -161,24 +173,43 @@ export default function PasteScout({ money, maxDays, excluded, onImport }: { mon
     return `would make ${usd(x.v.net)} (eBay about ${usd(x.v.sell)})`;
   };
 
+  const checkDate = (k: string, i: PasteItem) => {
+    const d = confirmDelivery(typed[k] ?? "", storeOf(i));
+    if (d?.days === undefined) { setDateMsg((m) => ({ ...m, [k]: "No date found. Copy the line that says when it arrives, for example: Delivery: Jan 02 - 05." })); return; }
+    const next = { ...dates, [k]: { days: d.days, text: (typed[k] ?? "").trim().slice(0, 90), at: Date.now() } };
+    setDates(next); save("paste:dates", next); setDateMsg((m) => ({ ...m, [k]: "" }));
+  };
   const card = ({ k, row, v }: (typeof all)[number]) => {
-    const i = row.item; const sure = yes.includes(k);
+    const i = row.item; const sure = yes.includes(k); const dated = own(i);
+    // an AliExpress results page only shows the best case, so the real date has to come from the product page
+    const needDate = !!i.store && !dated;
     return (
       <div key={k} className={`space-y-2 rounded-lg border bg-white p-3 ${sure ? "border-emerald-400" : "border-zinc-200"}`}>
         <p className="text-sm font-medium text-zinc-900">{i.title}</p>
         <Compare row={row} hits={v!.hits} onNo={(id) => mark(no, setNo, "paste:no", `${k}|${id}`)} />
         <p className="text-xs text-zinc-700">Buy {usd(i.price)}{money.extra > 0 ? " + tax" : ""}, sell about <b>{usd(v!.sell)}</b>, net <b className="text-emerald-700">{usd(v!.net)}</b>. {v!.sold > 0 ? <>{v!.sold} sold, about {v!.perMonth.toFixed(1)} a month.</> : "No sales seen."}</p>
         <ul className="text-xs text-amber-700">
-          {i.days === undefined ? <li>⚠ No delivery date was read: check it on Amazon.</li> : <li className="text-zinc-500">{i.delivery}</li>}
+          {dated ? <li className="text-emerald-700">✓ Your date &quot;{dated.text}&quot; reaches you in {dated.days} day{dated.days === 1 ? "" : "s"}, by your {shipBy(maxDays)} ship-by date.{dated.days === maxDays ? " No spare day." : ""}</li>
+            : i.days === undefined ? <li>⚠ No delivery date was read: check it on {storeOf(i)}.</li>
+              : i.fastest ? <li>⚠ &quot;{i.delivery}&quot; is the best case, not a promise.</li> : <li className="text-zinc-500">{i.delivery}</li>}
+          {i.promo && <li>⚠ Offer price ({i.promo}). Check what checkout really charges, especially for a second one.</li>}
+          {i.store && i.price < 10 && <li>⚠ Small AliExpress orders may pay shipping. Check checkout.</li>}
+          {bulky(i.title) && <li>⚠ Bulky item: the label will likely cost more than your {usd(money.ship)}.</li>}
           {i.minOrder > 0 && <li>⚠ Free delivery only on orders over ${i.minOrder}.</li>}
           {i.coupon && <li className="text-zinc-500">{i.coupon} (not counted in the profit)</li>}
           {i.lowStock && <li>⚠ {i.lowStock}</li>}
           {v!.hits.length === 1 && <li>⚠ Only one matching eBay listing, so the price could be wrong.</li>}
           {v!.sold > 0 && v!.perMonth < 1 && <li>⚠ Sells less than once a month.</li>}
         </ul>
+        {!!i.store && <div className="flex flex-wrap items-center gap-2 text-xs">
+          <input aria-label="Delivery line from the product page" value={typed[k] ?? ""} onChange={(e) => setTyped((t) => ({ ...t, [k]: e.target.value }))} placeholder="Delivery: Jan 02 - 05" className="min-w-0 flex-1 rounded border border-zinc-300 px-2 py-1" />
+          <button onClick={() => checkDate(k, i)} className="rounded border border-zinc-300 px-2.5 py-1">Check date</button>
+          {dateMsg[k] && <p className="w-full text-red-700">{dateMsg[k]}</p>}
+        </div>}
         <div className="flex flex-wrap items-center gap-3 text-xs">
           {!sure ? <button onClick={() => mark(yes, setYes, "paste:yes", k)} className="rounded border border-emerald-600 px-3 py-1.5 text-emerald-700">✓ Same item</button>
-            : i.asin ? <button onClick={() => onImport(i.url, Math.round(v!.sell * 100) / 100)} className="rounded bg-zinc-900 px-3 py-1.5 text-white">Import and list at {usd(v!.sell)}</button>
+            : i.store ? <span>{needDate ? "Now paste the delivery date from the product page above." : <b className="text-emerald-700">Ready. Opex can&apos;t import AliExpress yet, so create this listing on eBay by hand.</b>}</span>
+              : i.asin ? <button onClick={() => onImport(i.url, Math.round(v!.sell * 100) / 100)} className="rounded bg-zinc-900 px-3 py-1.5 text-white">Import and list at {usd(v!.sell)}</button>
               : <a href={i.url} target="_blank" rel="noreferrer" className="underline">Find it on Amazon, then paste its link in Import</a>}
           {sure && <span className="text-emerald-700">Confirmed by you</span>}
         </div>
@@ -189,9 +220,10 @@ export default function PasteScout({ money, maxDays, excluded, onImport }: { mon
   return (
     <div className="space-y-3">
       <div className="space-y-2 rounded-lg border border-zinc-200 bg-white p-3">
-        <p className="text-sm font-semibold text-zinc-900">Paste an Amazon results page</p>
-        <p className="text-xs text-zinc-500">On Amazon press Ctrl+A, then Ctrl+C. Click the box and press Ctrl+V. Uses only eBay&apos;s free lookups.</p>
-        <textarea aria-label="Paste an Amazon page here" rows={2} value="" onChange={() => undefined} disabled={!!busy} placeholder={busy ? "Working…" : "Paste here (Ctrl+V)"}
+        <p className="text-sm font-semibold text-zinc-900">Paste an Amazon or AliExpress results page</p>
+        <p className="text-xs text-zinc-500">Scroll to the bottom, press Ctrl+A, then Ctrl+C. Click the box and press Ctrl+V. Uses only eBay&apos;s free lookups.</p>
+        <p className="text-xs text-zinc-700">An order placed today ships by <b>{shipBy(maxDays)}</b>, so items must reach you within {maxDays} days.</p>
+        <textarea aria-label="Paste a results page here" rows={2} value="" onChange={() => undefined} disabled={!!busy} placeholder={busy ? "Working…" : "Paste here (Ctrl+V)"}
           onPaste={(e) => { e.preventDefault(); void take(readPaste(e.clipboardData.getData("text/html"), e.clipboardData.getData("text/plain"))); }}
           className="w-full rounded border border-dashed border-zinc-400 p-2 text-sm" />
         {busy && <p className="text-xs text-zinc-700">{busy}</p>}

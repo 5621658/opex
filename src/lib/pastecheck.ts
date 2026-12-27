@@ -1,9 +1,9 @@
 /** The eBay side of a pasted page: find listings of the same item and what they've sold. Uses only eBay's free calls. */
 import { EBAY_LIMIT_MSG, pool, searchListings, soldInfo, type Listing } from "./ebay";
-import { brandOf, judge, queries } from "./match";
+import { brandOf, judge, knownBrand, queries } from "./match";
 import { netProfit, type Money } from "./discover";
 
-export type PasteInput = { items: { key: string; title: string; price: number }[]; money: Money };
+export type PasteInput = { items: { key: string; title: string; price: number; store?: "aliexpress" }[]; money: Money };
 export type Hit = { itemId: string; title: string; price: number; url: string; image: string; seller: string; strong: boolean; unsure: string[]; sold?: number; created?: string };
 export type Checked = { key: string; hits: Hit[]; rejected: { title: string; why: string }[]; error?: string };
 
@@ -13,15 +13,15 @@ const isLimit = (s: string) => /call limit|too many requests|exceeded the number
 export async function checkPasted({ items, money }: PasteInput): Promise<{ items: Checked[]; calls: number }> {
   let calls = 0; let limited = false;
   const out = await pool(items, 5, 200_000, async (it): Promise<Checked> => {
-    const rejected: { title: string; why: string }[] = [];
+    const rejected: { title: string; why: string }[] = []; const loose = it.store === "aliexpress";
     try {
       if (limited) return { key: it.key, hits: [], rejected, error: EBAY_LIMIT_MSG };
       let passed: { l: Listing; strong: boolean; unsure: string[]; score: number }[] = [];
-      for (const q of queries(it.title)) {
+      for (const q of queries(it.title, loose)) {
         calls++;
         const res = await searchListings({ q, minPrice: Math.max(1, it.price * 0.8), maxPrice: Math.max(20, it.price * 6), usOnly: true });
         for (const l of res.items) {
-          const v = judge(it.title, l.title);
+          const v = judge(it.title, l.title, loose);
           if (v.ok) passed.push({ l, strong: v.strong, unsure: v.unsure, score: v.score });
           else if (rejected.length < 4) rejected.push({ title: l.title.slice(0, 90), why: v.why });
         }
@@ -33,7 +33,7 @@ export async function checkPasted({ items, money }: PasteInput): Promise<{ items
       if (hits.some((h) => netProfit(h.price, it.price, money).net >= money.minProfit)) {
         const ask = passed.filter((p) => !p.l.variation).slice(0, 5);
         const infos = await Promise.all(ask.map((p) => { calls++; return soldInfo(p.l.itemId); }));
-        const brand = brandOf(it.title);
+        const brand = loose ? knownBrand(it.title) : brandOf(it.title);
         for (const i of infos) {
           if (!i.ok) { if (isLimit(i.error ?? "")) limited = true; continue; }
           const at = hits.findIndex((h) => h.itemId === i.itemId); if (at < 0) continue;

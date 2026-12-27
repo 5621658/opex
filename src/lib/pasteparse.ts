@@ -8,6 +8,11 @@ export type PasteItem = {
   asin: string;            // "" when only plain text was pasted
   title: string; price: number; url: string; image: string;
   days?: number; delivery: string; bought: number; coupon: string; minOrder: number; lowStock: string;
+  store?: "aliexpress";    // unset = Amazon
+  id?: string;             // AliExpress item number, when the paste had links
+  fastest?: boolean;       // the date is only the best case, not a promise
+  promo?: string;          // the price is a special offer that may not repeat
+  options?: string;        // one listing, several sizes/counts: the price could be for any of them
 };
 
 const ASIN_IN_URL = /(?:\/|%2F)(?:dp|gp(?:\/|%2F)product)(?:\/|%2F)([A-Z0-9]{10})(?![A-Z0-9])/i;
@@ -115,10 +120,80 @@ export function parseText(text: string, now = Date.now()): PasteItem[] {
   return [...out.values()];
 }
 
+// ---------------- AliExpress ----------------
+// The page text is read line by line: title, (category, "8 sold", rating), price printed twice ("$18.89$18.89"), then offer and delivery lines.
+// Single prices belong to the "similar item" pop-ups and your cart sidebar, so they are ignored.
+const DOUBLE = /^\$\s?([\d,]+\.\d{2})\s*\$\s?\1$/;
+const SINGLE = /^\$\s?([\d,]+\.\d{2})$/;
+const ALI_SKIP = /^([\d.,]+[KkMm]?\+? sold|\d(\.\d)?|\([\d.,Kk]+\+?\)|[^,·]{2,30} · [^,·]{2,30}|choice|local\+?|bundle deals|welcome deal|super ?deals|sale|new|top selling)$/i;
+const OPTIONS = /\b\d+(?:\s*\/\s*\d+)+\s*-?\s*(?:pcs?|pack|count|colou?rs?|sets?|inch|cm|gb)\b|multi[- ]?sizes?|size options|various sizes|multiple options/i;
+
+export function parseAliText(text: string, now = Date.now()): PasteItem[] {
+  const lines = text.split(/\r?\n/).map((l) => clean(l).replace(/ {2,}/g, " ")).filter(Boolean);
+  let at = lines.map((l, i) => (DOUBLE.test(l) ? i : -1)).filter((i) => i >= 0);
+  if (!at.length) at = lines.map((l, i) => (SINGLE.test(l) && !/^only \d+ left/i.test(lines[i - 1] ?? "") && lines.slice(i + 1, i + 7).some((x) => /delivery|free shipping/i.test(x)) ? i : -1)).filter((i) => i >= 0);
+  const out = new Map<string, PasteItem>();
+  at.forEach((p, n) => {
+    let j = p - 1; while (j >= 0 && ALI_SKIP.test(lines[j])) j--;
+    const title = lines[j] ?? "";
+    if (title.length < 10 || /^\$|saved$|delivery|shipping|similar item|returning shoppers|lowest price|no interest/i.test(title)) return;
+    const after = lines.slice(p + 1, Math.min(p + 12, at[n + 1] ?? lines.length));
+    const stop = after.findIndex((l) => /^(best similar item|similar items|only \d+ left)$/i.test(l) || SINGLE.test(l));
+    const own = stop >= 0 ? after.slice(0, stop) : after;
+    const dated = own.filter((l) => /delivery|arrives/i.test(l) && arrivalDays(l, now) !== undefined);
+    const line = dated.find((l) => !/fastest/i.test(l)) ?? dated[0];
+    const fee = own.join("\n").match(/shipping:?\s*\$([\d.]+)|\$([\d.]+)\s+shipping/i);
+    const price = Number(lines[p].match(/[\d,]+\.\d{2}/)![0].replace(/,/g, "")) + Number(fee?.[1] ?? fee?.[2] ?? 0);
+    const sold = lines.slice(j + 1, p).join("\n").match(/([\d.,]+)\s*([KkMm])?\+? sold/);
+    const minOrder = Number(own.join(" ").match(/free shipping (?:on )?(?:orders )?over \$(\d+)/i)?.[1] ?? 0);
+    const item: PasteItem = {
+      store: "aliexpress", asin: "", title: title.slice(0, 300), price: Math.round(price * 100) / 100, image: "",
+      url: `https://www.aliexpress.com/wholesale?SearchText=${encodeURIComponent(title.slice(0, 80))}`,
+      days: line ? arrivalDays(line, now) : undefined, delivery: line?.slice(0, 110) ?? "", fastest: !!line && /fastest/i.test(line),
+      bought: sold ? Math.round(Number(sold[1].replace(/,/g, "")) * (/k/i.test(sold[2] ?? "") ? 1000 : /m/i.test(sold[2] ?? "") ? 1e6 : 1)) : 0,
+      coupon: "", minOrder, lowStock: "",
+      promo: own.find((l) => /returning shoppers|new shoppers|welcome deal|\bsaved$/i.test(l)) ?? "",
+      options: title.match(OPTIONS)?.[0] ?? "",
+    };
+    if (item.price > 0 && !out.has(title.toLowerCase())) out.set(title.toLowerCase(), item);
+  });
+  return [...out.values()];
+}
+
+const ALI_ITEM = /\/item\/(\d{8,20})\.html/;
+const bare = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+/** The copied HTML adds what the text can't carry: each product's own link and photo, matched back by title. */
+export function addAliLinks(items: PasteItem[], doc: Document): PasteItem[] {
+  const by = new Map<string, { text: string; image: string; host: string }>();
+  for (const a of Array.from(doc.querySelectorAll("a[href]"))) {
+    const href = a.getAttribute("href") ?? ""; const id = href.match(ALI_ITEM)?.[1]; if (!id) continue;
+    const e = by.get(id) ?? { text: "", image: "", host: /aliexpress\.us/i.test(href) ? "www.aliexpress.us" : "www.aliexpress.com" };
+    e.text += ` ${bare(a.textContent ?? "")} ${Array.from(a.querySelectorAll("img[alt]")).map((i) => bare(i.getAttribute("alt") ?? "")).join(" ")}`;
+    if (!e.image) for (const img of Array.from(a.querySelectorAll("img[src]"))) {
+      let src = img.getAttribute("src") ?? ""; if (src.startsWith("//")) src = `https:${src}`;
+      // the first large picture is the product; tiny badges and icons are PNGs with their size in the name
+      if (/^https:\/\/[\w.-]+\.(alicdn\.com|aliexpress-media\.com)\/kf\//.test(src) && !/\/\d{1,2}x\d{1,2}\.png/i.test(src)) { e.image = src; break; }
+    }
+    by.set(id, e);
+  }
+  const used = new Set<string>();
+  return items.map((it) => {
+    const want = bare(it.title).slice(0, 60);
+    const hit = [...by].find(([id, e]) => !used.has(id) && e.text.includes(want));
+    if (!hit) return it;
+    used.add(hit[0]);
+    return { ...it, id: hit[0], url: `https://${hit[1].host}/item/${hit[0]}.html`, image: hit[1].image };
+  });
+}
+
 export function readPaste(html: string, text: string, now = Date.now()): PasteItem[] {
+  if (/\baliexpress\b/i.test(text) && !/^add to cart$/im.test(text) || /aliexpress\.(com|us)\/item\//i.test(html)) {
+    const items = parseAliText(text, now);
+    return html && items.length ? addAliLinks(items, new DOMParser().parseFromString(html, "text/html")) : items;
+  }
   const fromHtml = html ? parseHtml(new DOMParser().parseFromString(html, "text/html"), now) : [];
   const fromText = text ? parseText(text, now) : [];
   return fromHtml.length >= fromText.length * 0.5 && fromHtml.length ? fromHtml : fromText;
 }
 
-export const keyOfItem = (i: PasteItem) => i.asin || i.title.toLowerCase().slice(0, 80);
+export const keyOfItem = (i: PasteItem) => i.asin || (i.store ? `ali:${i.title.toLowerCase().slice(0, 90)}` : i.title.toLowerCase().slice(0, 80));

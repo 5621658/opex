@@ -73,7 +73,7 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
   const [credits, setCredits] = useState(0); const [ebayCalls, setEbayCalls] = useState(0);
   const [learn, setLearn] = useState<Learn>(emptyLearn()); const learnRef = useRef<Learn>(emptyLearn()); const [saveCr, setSaveCr] = useState(0);
   // delivery rule: where you are, how fast it must arrive, and the sales tax you pay (shared with the Calculator)
-  const [zip, setZip] = useState("77498"); const [maxDays, setMaxDays] = useState("3"); const [taxPct, setTaxPct] = useState("8.25");
+  const [zip, setZip] = useState("77498"); const [maxDays, setMaxDays] = useState("6"); const [taxPct, setTaxPct] = useState("8.25");
   const [clock, setClock] = useState(() => Date.now());   // ticks every few minutes so "checked 7 hours ago" becomes "check again" without a click
   const [amzNote, setAmzNote] = useState("");
   const [azRows, setAzRows] = useState<AzRow[]>([]); const [azSeen, setAzSeen] = useState<Set<string>>(new Set()); const [azNote, setAzNote] = useState("");
@@ -89,7 +89,7 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
     setShip(get("calc:lastShip") ?? ""); setMinProfit(get("research:profit") ?? "15"); setMaxCost(get("research:maxCost") ?? "60");
     setExclude(get("discover:exclude") ?? "");
     setAzSeen(new Set(readJson<string[]>("discover:azseen", []))); setAzRows(readJson<AzRow[]>("discover:azrows", []));
-    setZip(get("discover:zip") ?? "77498"); setMaxDays(get("discover:maxDays") ?? "3"); setTaxPct(readBuyTax());
+    setZip(get("discover:zip") ?? "77498"); setMaxDays(get("discover:handling") ?? "6"); setTaxPct(readBuyTax());
     try { setSeen(JSON.parse(get("discover:seen") ?? "[]")); } catch { /* ignore */ }
     try { const p = JSON.parse(get("discover:prefs") ?? "{}"); setDismissed(p.dismissed ?? []); setSaved(p.saved ?? []); } catch { /* ignore */ }
     setCredits(num(get(monthKey), 0)); setEbayCalls(num(get(callKey), 0)); setSaveCr(num(get(saveKey), 0));
@@ -118,7 +118,7 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
   }, [pool, done, results, dropped, funnels]);
   useEffect(() => { if (loaded.current) put("discover:prefs", JSON.stringify({ dismissed: dismissed.slice(-500), saved: saved.slice(-200) })); }, [dismissed, saved]);
 
-  const days = Math.max(0, Math.min(14, Math.round(num(maxDays, 3))));
+  const days = Math.max(0, Math.min(14, Math.round(num(maxDays, 6))));
   const money: Money = { ship: num(ship), fee: num(get("calc:fee"), 14.61), tax: num(get("calc:tax"), 10), extra: num(taxPct, 8.25), minProfit: num(minProfit, 15), maxCost: num(maxCost, 60), maxDays: days };
   const excluded = exclude.toLowerCase().split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
   const isExcluded = (title: string) => excluded.some((x) => title.toLowerCase().includes(x));
@@ -137,7 +137,7 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
     return j;
   }
   const needShip = () => { if (money.ship <= 0) { setError("Enter your shipping label cost first (it's needed to work out profit)."); return true; } return false; };
-  const saveInputs = () => { put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost); put("discover:zip", zip); put("discover:maxDays", maxDays); };
+  const saveInputs = () => { put("discover:exclude", exclude); put("research:profit", minProfit); put("research:maxCost", maxCost); put("discover:zip", zip); put("discover:handling", maxDays); };
 
   // ---------- eBay best sellers -> Amazon by UPC (uses Bright Data credits) ----------
   /** Look up the next batch of eBay leads on Amazon BY UPC, work out the profit, and add the good ones to the list. */
@@ -545,7 +545,7 @@ export default function Discover({ onImport }: { onImport: (url: string, listAt?
           <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <label>Never show (brands or words)<input value={exclude} onChange={(e) => setExclude(e.target.value)} className={`${inp} w-full mt-1`} placeholder="apple, nike" /></label>
             <label>Your ZIP<input inputMode="numeric" maxLength={5} value={zip} onChange={(e) => { setZip(e.target.value); put("discover:zip", e.target.value); }} className={`${inp} w-full mt-1`} placeholder="77498" /></label>
-            <label title="The latest you can have it in hand. Anything that can't be shown to arrive in time is marked not qualified.">Must arrive within (days)<input inputMode="numeric" value={maxDays} onChange={(e) => { setMaxDays(e.target.value); put("discover:maxDays", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
+            <label title="The latest you can have it in hand. Anything that can't be shown to arrive in time is marked not qualified.">Handling time: must reach you within (days)<input inputMode="numeric" value={maxDays} onChange={(e) => { setMaxDays(e.target.value); put("discover:handling", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
             <label title="Texas sales tax in Sugar Land is 8.25%. Set 0 if you buy tax-exempt. Shared with the Calculator.">Sales tax + extras on cost %<input inputMode="decimal" value={taxPct} onChange={(e) => { setTaxPct(e.target.value); put("calc:extra", e.target.value); }} className={`${inp} w-full mt-1`} /></label>
           </div>
           <p className="mt-2 text-zinc-500">Delivery rule: an item is only &quot;ready to buy&quot; when it can reach you within {days} day{days === 1 ? "" : "s"} <i>and you confirmed it</i>. Amazon&apos;s data shows the arrival date for the scraper&apos;s location, not yours, so open the Amazon page, read the date for {zip || "your ZIP"} and paste it into the box on the card.</p>

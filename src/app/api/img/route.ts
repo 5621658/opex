@@ -2,12 +2,12 @@ import { requireAuth } from "@/lib/session";
 
 const HOSTS = new Set(["m.media-amazon.com", "images-na.ssl-images-amazon.com", "i.ebayimg.com"]);
 
-/** Hands a product photo to the browser from our own address, so two photos can be compared. Only Amazon and eBay image servers. */
+/** Hands a product photo to the browser from our own address, so two photos can be compared. Only Amazon, AliExpress and eBay image servers. */
 export async function GET(req: Request) {
   const denied = await requireAuth(); if (denied) return denied;
   let u: URL;
   try { u = new URL(new URL(req.url).searchParams.get("u") ?? ""); } catch { return new Response("Bad address", { status: 400 }); }
-  if (u.protocol !== "https:" || !HOSTS.has(u.hostname)) return new Response("Not allowed", { status: 400 });
+  if (u.protocol !== "https:" || !(HOSTS.has(u.hostname) || /\.(alicdn\.com|aliexpress-media\.com)$/.test(u.hostname))) return new Response("Not allowed", { status: 400 });
   try {
     const r = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(8000) });
     const type = r.headers.get("content-type") ?? "";

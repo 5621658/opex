@@ -4,7 +4,7 @@ import { checkPasted } from "@/lib/pastecheck";
 
 export const maxDuration = 300;
 const Body = z.object({
-  items: z.array(z.object({ key: z.string().min(1).max(100), title: z.string().min(5).max(300), price: z.number().positive().max(5000) })).min(1).max(20),
+  items: z.array(z.object({ key: z.string().min(1).max(100), title: z.string().min(5).max(300), price: z.number().positive().max(5000), store: z.literal("aliexpress").optional() })).min(1).max(20),
   money: z.object({ ship: z.number().min(0).max(200), minProfit: z.number().min(0).max(1000), fee: z.number().min(0).max(40), tax: z.number().min(0).max(30), extra: z.number().min(0).max(30), maxCost: z.number().min(1).max(5000) }),
 });
 
